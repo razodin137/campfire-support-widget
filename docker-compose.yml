@@ -1,0 +1,14 @@
+services:
+  widget:
+    build: .
+    container_name: campfire-support-widget
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:4321:4321"
+      - "127.0.0.1:4322:4322"
+    volumes:
+      - widget-data:/app/data
+
+volumes:
+  widget-data:
