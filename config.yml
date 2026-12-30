@@ -7,13 +7,13 @@
 # Per-embed HTML attributes (data-title, data-subtitle, data-launcher,
 # data-greeting) override these values for that embed.
 
-title: Support
-subtitle: We usually reply in a few minutes
-launcher: Chat with us
-greeting: Send us a message and we'll get back to you here.
+title: Support Team -- Real Humans
+subtitle: We usually reply in a few minutes or less.
+launcher: Chat with our expert support.
+greeting: Looking forward to getting back to you.
 
 # Shown as a mailto: link in the widget header; blank hides it.
-support_email: ""
+support_email: email@example.com
 
 # Conversation routing:
 #   direct = each visitor gets a direct room (Ping) with the signed-in admin
@@ -22,7 +22,19 @@ support_mode: rooms
 
 # Rooms mode only: comma-separated Campfire display names or numeric user ids
 # added to each new visitor room. Blank uses only the signed-in admin.
-support_members: John
+support_members: ""
 
 # Rooms mode only: milliseconds between polls of active rooms (1000-60000).
-poll_interval_ms: 3000
+poll_interval_ms: 1000
+
+# Ghost member login:
+#   off      = anonymous visitors (default)
+#   optional = signed-in Ghost members skip the name prompt; anonymous visitors allowed
+#   required = only signed-in Ghost members can chat
+#   paid     = only signed-in Ghost members with paid/comped status can chat
+# ghost_url is your Ghost site origin, e.g. https://blog.example.com (required
+# when ghost_auth is not off). GHOST_ADMIN_API_KEY must be set in the bridge
+# environment for member lookups. The widget must be embedded on the Ghost site
+# so it can read the member session.
+ghost_auth: required
+ghost_url: "http://ghost.localhost"

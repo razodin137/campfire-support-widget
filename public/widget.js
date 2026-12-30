@@ -122,6 +122,19 @@
     .name-form button:disabled { opacity: 0.5; cursor: default; }
     .intro-status { font-size: 12px; color: #6b7280; min-height: 0; }
     .intro-status.error { color: #e11d48; }
+    .gate {
+      flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 14px;
+      padding: 24px 18px; background: #f9fafb;
+    }
+    .gate-text { margin: 0; font-size: 14px; line-height: 1.5; color: #111827; }
+    .gate-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .gate button {
+      height: 38px; padding: 0 14px; border: 0; border-radius: 10px; cursor: pointer;
+      font: 600 13px/1 inherit;
+    }
+    .gate button:disabled { opacity: 0.5; cursor: default; }
+    .gate-primary { background: #1f2937; color: #fff; }
+    .gate-secondary { background: #e5e7eb; color: #111827; }
     @keyframes intro-in {
       from { opacity: 0; transform: translateY(4px); }
       to { opacity: 1; transform: translateY(0); }
@@ -298,6 +311,28 @@
   intro.appendChild(introStatus)
   panel.appendChild(intro)
 
+  const gate = document.createElement("section")
+  gate.className = "gate"
+  gate.hidden = true
+  gate.setAttribute("aria-label", "Sign in required")
+  const gateText = document.createElement("p")
+  gateText.className = "gate-text"
+  const gateActions = document.createElement("div")
+  gateActions.className = "gate-actions"
+  const gateSignIn = document.createElement("button")
+  gateSignIn.type = "button"
+  gateSignIn.className = "gate-primary"
+  gateSignIn.textContent = "Sign in with Ghost"
+  const gateRetry = document.createElement("button")
+  gateRetry.type = "button"
+  gateRetry.className = "gate-secondary"
+  gateRetry.textContent = "Retry"
+  gateActions.appendChild(gateSignIn)
+  gateActions.appendChild(gateRetry)
+  gate.appendChild(gateText)
+  gate.appendChild(gateActions)
+  panel.appendChild(gate)
+
   const log = document.createElement("div")
   log.className = "log"
   log.setAttribute("aria-live", "polite")
@@ -339,7 +374,9 @@
   let nameSubmitting = false
   let chatIdValue = ""
   let copyResetTimer = 0
+  let gateCode = ""
   let rememberOpen = false
+  const GHOST_GATE_CODES = [ "ghost_login_required", "ghost_paid_required", "ghost_not_configured" ]
   try {
     visitorToken = localStorage.getItem("support-chat-token") || ""
   } catch {
@@ -408,6 +445,8 @@
 
   function showIntro() {
     chatReady = false
+    gate.hidden = true
+    gateCode = ""
     intro.hidden = false
     log.hidden = true
     status.hidden = true
@@ -417,10 +456,37 @@
 
   function showChat() {
     chatReady = true
+    gate.hidden = true
+    gateCode = ""
     intro.hidden = true
     log.hidden = false
     status.hidden = false
     form.hidden = false
+  }
+
+  function showGhostGate(code, message) {
+    chatReady = false
+    banned = false
+    gateCode = code || "ghost_login_required"
+    intro.hidden = true
+    log.hidden = true
+    status.hidden = true
+    form.hidden = true
+    gate.hidden = false
+    const paid = gateCode === "ghost_paid_required"
+    const unconfigured = gateCode === "ghost_not_configured"
+    gateText.textContent = message || (paid ? "This chat is for paid members. Sign in with a paid Ghost account to continue." : "Sign in with your Ghost account to start the chat.")
+    gateSignIn.hidden = unconfigured
+    gateSignIn.disabled = false
+    gateRetry.disabled = false
+    if (rememberOpen && !open) toggle(true)
+    if (open) (unconfigured ? gateRetry : gateSignIn).focus()
+  }
+
+  function applyGateConfig(data) {
+    if (!data) return
+    if (data.widget) applyServerConfig(data.widget)
+    if (data.supportEmail) setSupportEmail(data.supportEmail)
   }
 
   function setVisitorToken(token) {
@@ -633,13 +699,65 @@
     if (!open && isAgent) setUnread(unread + 1)
   }
 
+  function probeGhostMember() {
+    return fetch("/members/api/session", { cache: "no-store", credentials: "same-origin" })
+      .then((res) => {
+        if (!res.ok) return ""
+        return res.text().then((text) => {
+          const token = String(text || "").trim()
+          const parts = token.split(".")
+          return parts.length === 3 && parts.every((part) => part.length > 0) ? token : ""
+        })
+      })
+      .catch(() => "")
+  }
+
+  function startSession() {
+    gate.hidden = true
+    gateCode = ""
+    probeGhostMember().then((ghostToken) => {
+      return fetch(`${base}/api/session`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({ token: ghostToken || "", visitorToken })
+      })
+        .then((res) => res.json().catch(() => ({})).then((data) => ({ ok: res.ok, data })))
+        .then(({ ok, data }) => {
+          if (!ok) {
+            applyGateConfig(data)
+            if (data && GHOST_GATE_CODES.includes(data.code)) {
+              showGhostGate(data.code, data.error)
+              return
+            }
+            loadHistory()
+            return
+          }
+          if (data && data.token) setVisitorToken(data.token)
+          if (data && data.widget) applyServerConfig(data.widget)
+          if (data && data.supportEmail) setSupportEmail(data.supportEmail)
+          loadHistory()
+        })
+        .catch(() => loadHistory())
+    })
+  }
+
   function loadHistory() {
     fetch(`${base}/api/messages`, { headers: apiHeaders({ accept: "application/json" }) })
       .then((res) => {
-        if (res.status === 403) {
-          showChat()
-          markBanned()
-          return null
+        if (res.status === 401 || res.status === 403) {
+          return res.json().catch(() => ({})).then((err) => {
+            if (GHOST_GATE_CODES.includes(err.code)) {
+              applyGateConfig(err)
+              showGhostGate(err.code, err.error)
+              return null
+            }
+            if (res.status === 403) {
+              showChat()
+              markBanned()
+              return null
+            }
+            return Promise.reject(new Error(err.error || `HTTP ${res.status}`))
+          })
         }
         return res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))
       })
@@ -701,11 +819,24 @@
       scrollToBottom()
       if (chatReady) input.focus()
       else if (!intro.hidden) nameInput.focus()
+      else if (!gate.hidden) (gateSignIn.hidden ? gateRetry : gateSignIn).focus()
     }
   }
 
   launcher.addEventListener("click", () => toggle(!open))
   close.addEventListener("click", () => toggle(false))
+  gateSignIn.addEventListener("click", () => {
+    try {
+      if (window.location.hash !== "#/portal/") window.location.hash = "#/portal/"
+    } catch {
+      /* ignore */
+    }
+  })
+  gateRetry.addEventListener("click", () => startSession())
+  window.addEventListener("hashchange", () => {
+    if (gate.hidden || gateCode === "ghost_not_configured") return
+    if (!String(window.location.hash || "").startsWith("#/portal")) startSession()
+  })
   panel.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && open) toggle(false)
   })
@@ -766,13 +897,23 @@
       body: JSON.stringify({ name, email, ...clientMeta() })
     })
       .then((res) => {
-        if (res.status === 403) {
-          showChat()
-          markBanned()
-          return Promise.reject(new Error("Chat is unavailable from this network."))
+        if (!res.ok) {
+          return res.json().catch(() => ({})).then((err) => {
+            if (GHOST_GATE_CODES.includes(err.code)) {
+              applyGateConfig(err)
+              showGhostGate(err.code, err.error)
+              return Promise.reject(Object.assign(new Error(err.error || "Sign in to chat."), { handled: true }))
+            }
+            if (res.status === 403) {
+              showChat()
+              markBanned()
+              return Promise.reject(new Error("Chat is unavailable from this network."))
+            }
+            if (res.status === 409) return { name: err.name || name }
+            return Promise.reject(new Error(err.error || `HTTP ${res.status}`))
+          })
         }
-        if (res.status === 409) return res.json().then((err) => ({ name: err.name || name }))
-        return res.ok ? res.json() : res.json().then((err) => Promise.reject(new Error(err.error || `HTTP ${res.status}`)))
+        return res.json()
       })
       .then((data) => {
         setVisitorName(data.name || name)
@@ -781,6 +922,7 @@
         scrollToBottom()
       })
       .catch((err) => {
+        if (err && err.handled) return
         introStatus.textContent = errorMessage(err, "Could not save your name — please try again.")
         introStatus.className = "intro-status error"
       })
@@ -803,23 +945,36 @@
       body: JSON.stringify({ body: text })
     })
       .then((res) => {
-        if (res.status === 403) {
-          markBanned()
-          return Promise.reject(new Error("Chat is unavailable from this network."))
+        if (!res.ok) {
+          return res.json().catch(() => ({})).then((err) => {
+            if (GHOST_GATE_CODES.includes(err.code)) {
+              applyGateConfig(err)
+              showGhostGate(err.code, err.error)
+              return Promise.reject(Object.assign(new Error(err.error || "Sign in to chat."), { handled: true }))
+            }
+            if (res.status === 403) {
+              markBanned()
+              return Promise.reject(new Error("Chat is unavailable from this network."))
+            }
+            return Promise.reject(new Error(err.error || `HTTP ${res.status}`))
+          })
         }
-        return res.ok ? res.json() : res.json().then((err) => Promise.reject(new Error(err.error || `HTTP ${res.status}`)))
+        return res.json()
       })
       .then((message) => {
         input.value = ""
         append(message)
         setStatus("")
       })
-      .catch((err) => setStatus(errorMessage(err, "Message could not be sent. Please try again."), true))
+      .catch((err) => {
+        if (err && err.handled) return
+        setStatus(errorMessage(err, "Message could not be sent. Please try again."), true)
+      })
       .finally(() => {
         if (!banned) send.disabled = false
         input.focus()
       })
   })
 
-  loadHistory()
+  startSession()
 })()

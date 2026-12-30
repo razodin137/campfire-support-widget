@@ -29,6 +29,7 @@ const CAMPFIRE_ADMIN_COOKIE = process.env.CAMPFIRE_ADMIN_COOKIE || ""
 const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${+process.env.API_PORT || 4321}`).replace(/\/+$/, "")
 const WEBHOOK_TOKEN = process.env.WEBHOOK_TOKEN || ""
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ""
+const GHOST_ADMIN_API_KEY = process.env.GHOST_ADMIN_API_KEY || ""
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const TRUST_PROXY = Math.max(0, parseInt(process.env.TRUST_PROXY || "0", 10) || 0)
 const PROXY_HOST = process.env.ONCE_PROXY_HOST || "once-proxy"
@@ -106,6 +107,12 @@ const POLL_INTERVAL_DEFAULT = 3000
 const POLL_INTERVAL_MIN = 1000
 const POLL_INTERVAL_MAX = 60000
 const MAX_SUPPORT_MEMBERS = 100
+const GHOST_AUTH_DEFAULT = "off"
+const GHOST_SESSION_TTL = 12 * 60 * 60 * 1000
+const GHOST_JWKS_TTL = 10 * 60 * 1000
+const GHOST_MEMBER_TTL = 5 * 60 * 1000
+const GHOST_PAID_STATUSES = new Set([ "paid", "comped" ])
+const TRAILING_SLASHES_RE = /\/+$/
 const SETTINGS = settingsFrom(FILE_CONFIG)
 
 const hasAdminLogin = Boolean(CAMPFIRE_ADMIN_EMAIL && CAMPFIRE_ADMIN_PASSWORD)
@@ -247,6 +254,196 @@ function campfireRequest(urlStr, { method = "GET", headers = {}, body = null, ti
     if (body != null) req.write(body)
     req.end()
   })
+}
+
+// --- Ghost member login -----------------------------------------------------
+//
+// Members sign in on their Ghost site; the widget reads the short-lived member
+// session token from /members/api/session (same origin) and exchanges it here.
+// The token is an RS512 JWT signed by Ghost, verifiable against the site's
+// published JWKS. The Ghost Admin API key resolves the member's name, email,
+// and paid status.
+
+let ghostJwksCache = { url: "", keys: [], at: 0 }
+const ghostMemberCache = new Map()
+
+function resetGhostCaches() {
+  ghostJwksCache = { url: "", keys: [], at: 0 }
+  ghostMemberCache.clear()
+}
+
+function ghostConfigured() {
+  return Boolean(SETTINGS.ghostUrl && GHOST_ADMIN_API_KEY)
+}
+
+function ghostRequest(urlStr, { method = "GET", headers = {}, timeout = 6000 } = {}) {
+  return new Promise((resolve, reject) => {
+    let url
+    try {
+      url = new URL(urlStr)
+    } catch {
+      reject(new Error("bad ghost url"))
+      return
+    }
+    const isLocal = url.hostname === "localhost" || url.hostname.endsWith(".localhost")
+    const defaultPort = url.protocol === "https:" ? 443 : 80
+    const opts = {
+      host: isLocal ? PROXY_HOST : url.hostname,
+      port: isLocal ? PROXY_PORT : Number(url.port) || defaultPort,
+      method,
+      path: url.pathname + url.search,
+      headers: { host: url.host, ...headers }
+    }
+    const lib = !isLocal && url.protocol === "https:" ? https : http
+    const req = lib.request(opts, (res) => {
+      const chunks = []
+      res.on("data", (chunk) => chunks.push(chunk))
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }))
+      res.on("error", reject)
+    })
+    req.setTimeout(timeout, () => req.destroy(new Error("ghost request timed out")))
+    req.on("error", reject)
+    req.end()
+  })
+}
+
+function parseJsonBuffer(buffer) {
+  try {
+    return JSON.parse(buffer.toString("utf8"))
+  } catch {
+    return null
+  }
+}
+
+function verifyGhostRsaSignature(jwk, signingInput, signature) {
+  try {
+    const publicKey = crypto.createPublicKey({ key: jwk, format: "jwk" })
+    return crypto.verify(
+      "sha512",
+      Buffer.from(signingInput),
+      { key: publicKey, padding: crypto.constants.RSA_PKCS1_PADDING },
+      Buffer.from(signature, "base64url")
+    )
+  } catch {
+    return false
+  }
+}
+
+async function fetchGhostJwks(force = false) {
+  if (!SETTINGS.ghostUrl) throw Object.assign(new Error("Ghost URL is not configured"), { status: 503 })
+  if (!force && ghostJwksCache.url === SETTINGS.ghostUrl && ghostJwksCache.keys.length && Date.now() - ghostJwksCache.at < GHOST_JWKS_TTL) {
+    return ghostJwksCache.keys
+  }
+  const res = await ghostRequest(`${SETTINGS.ghostUrl}/members/.well-known/jwks.json`)
+  if (res.status !== 200) throw Object.assign(new Error(`ghost jwks fetch failed (${res.status})`), { status: 502 })
+  const data = parseJsonBuffer(res.body)
+  const keys = data && Array.isArray(data.keys) ? data.keys : []
+  ghostJwksCache = { url: SETTINGS.ghostUrl, keys, at: Date.now() }
+  return keys
+}
+
+async function verifyGhostMemberToken(token) {
+  const bad = (message = "invalid member token") => Object.assign(new Error(message), { status: 401 })
+  const parts = String(token || "").split(".")
+  if (parts.length !== 3) throw bad()
+  let header
+  try {
+    header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"))
+  } catch {
+    throw bad()
+  }
+  if (!header || header.alg !== "RS512" || !header.kid) throw bad()
+
+  let keys = await fetchGhostJwks(false)
+  let jwk = keys.find((key) => key.kid === header.kid)
+  if (!jwk) {
+    keys = await fetchGhostJwks(true)
+    jwk = keys.find((key) => key.kid === header.kid)
+  }
+  if (!jwk) throw bad()
+  if (!verifyGhostRsaSignature(jwk, `${parts[0]}.${parts[1]}`, parts[2])) throw bad()
+
+  let claims
+  try {
+    claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"))
+  } catch {
+    throw bad()
+  }
+  const now = Math.floor(Date.now() / 1000)
+  if (typeof claims.exp !== "number" || claims.exp < now) throw bad()
+  if (typeof claims.nbf === "number" && claims.nbf > now + 60) throw bad()
+  const expected = `${SETTINGS.ghostUrl}/members/api`
+  const strip = (value) => String(value || "").replace(TRAILING_SLASHES_RE, "")
+  if (strip(claims.iss) !== expected || strip(claims.aud) !== expected) throw bad()
+  if (claims.scope && !String(claims.scope).includes("members:identity")) throw bad()
+  const email = typeof claims.sub === "string" ? normalizeEmail(claims.sub) : ""
+  if (!email) throw bad()
+  return { email }
+}
+
+function ghostAdminJwt() {
+  const [ id, secret ] = GHOST_ADMIN_API_KEY.split(":")
+  if (!id || !secret) throw Object.assign(new Error("GHOST_ADMIN_API_KEY is not configured"), { status: 503 })
+  const now = Math.floor(Date.now() / 1000)
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT", kid: id })).toString("base64url")
+  const payload = Buffer.from(JSON.stringify({ iss: id, iat: now, exp: now + 300, aud: "/ghost/api/admin/" })).toString("base64url")
+  const signature = crypto.createHmac("sha256", Buffer.from(secret, "hex")).update(`${header}.${payload}`).digest("base64url")
+  return `${header}.${payload}.${signature}`
+}
+
+async function lookupGhostMember(email) {
+  const key = `${SETTINGS.ghostUrl}|${email.toLowerCase()}`
+  const hit = ghostMemberCache.get(key)
+  if (hit && Date.now() - hit.at < GHOST_MEMBER_TTL) return hit.member
+
+  const filter = encodeURIComponent(`email:'${email}'`)
+  const res = await ghostRequest(
+    `${SETTINGS.ghostUrl}/ghost/api/admin/members/?filter=${filter}&limit=1`,
+    { headers: { authorization: `Ghost ${ghostAdminJwt()}` } }
+  )
+  if (res.status !== 200) throw Object.assign(new Error(`ghost member lookup failed (${res.status})`), { status: 502 })
+  const data = parseJsonBuffer(res.body)
+  const member = data && Array.isArray(data.members) ? data.members[0] : null
+  if (!member || String(member.email || "").toLowerCase() !== email.toLowerCase()) {
+    throw Object.assign(new Error("no such member"), { status: 403 })
+  }
+  const resolved = {
+    id: String(member.id || ""),
+    email: normalizeEmail(member.email) || email,
+    name: cleanName(member.name || "") || email.split("@")[0],
+    status: String(member.status || "free").toLowerCase(),
+    tiers: Array.isArray(member.tiers) ? member.tiers.map((tier) => String(tier.name || "")).filter(Boolean) : []
+  }
+  ghostMemberCache.set(key, { member: resolved, at: Date.now() })
+  return resolved
+}
+
+function applyVisitorGhost(visitor, member) {
+  visitor.ghostMemberId = member.id
+  visitor.ghostEmail = member.email
+  visitor.ghostName = member.name
+  visitor.ghostStatus = member.status
+  visitor.ghostCheckedAt = Date.now()
+  const ghostName = cleanName(member.name) || member.email.split("@")[0]
+  if (ghostName) visitor.name = ghostName
+  visitor.email = member.email
+}
+
+function chatConfigPayload() {
+  return { widget: SETTINGS.widget, supportEmail: SETTINGS.supportEmail }
+}
+
+/** Returns null when the visitor may chat, otherwise an HTTP error payload. */
+function visitorGhostGate(visitor) {
+  const mode = SETTINGS.ghostAuth
+  if (mode === "off" || mode === "optional") return null
+  if (!ghostConfigured()) return { status: 503, error: "Ghost login is not configured.", code: "ghost_not_configured" }
+  const fresh = Boolean(visitor && visitor.ghostMemberId) && Number.isFinite(visitor.ghostCheckedAt) && Date.now() - visitor.ghostCheckedAt < GHOST_SESSION_TTL
+  if (!fresh) return { status: 401, error: "Sign in with your Ghost account to chat.", code: "ghost_login_required" }
+  if (mode === "paid" && !GHOST_PAID_STATUSES.has(String(visitor.ghostStatus || "").toLowerCase())) {
+    return { status: 403, error: "This chat is for paid members.", code: "ghost_paid_required" }
+  }
+  return null
 }
 
 // --- Campfire admin session (bot + direct room provisioning) ----------------
@@ -524,13 +721,32 @@ function normalizePollInterval(value) {
   return interval >= POLL_INTERVAL_MIN && interval <= POLL_INTERVAL_MAX ? interval : 0
 }
 
+function normalizeGhostAuth(value) {
+  const mode = String(value || "").trim().toLowerCase()
+  return mode === "off" || mode === "optional" || mode === "required" || mode === "paid" ? mode : ""
+}
+
+function normalizeGhostUrl(value) {
+  const raw = String(value || "").trim()
+  if (!raw) return ""
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== "http:" && url.protocol !== "https:") return ""
+    return `${url.origin}${url.pathname.replace(TRAILING_SLASHES_RE, "")}`
+  } catch {
+    return ""
+  }
+}
+
 function settingsFrom(source) {
   return {
     widget: widgetCopyFrom(source),
     supportEmail: normalizeEmail(source.support_email) || SUPPORT_EMAIL_FALLBACK,
     supportMode: normalizeSupportMode(source.support_mode) || SUPPORT_MODE_DEFAULT,
     supportMembers: parseSupportMembers(source.support_members),
-    pollIntervalMs: normalizePollInterval(source.poll_interval_ms) || POLL_INTERVAL_DEFAULT
+    pollIntervalMs: normalizePollInterval(source.poll_interval_ms) || POLL_INTERVAL_DEFAULT,
+    ghostAuth: normalizeGhostAuth(source.ghost_auth) || GHOST_AUTH_DEFAULT,
+    ghostUrl: normalizeGhostUrl(source.ghost_url)
   }
 }
 
@@ -543,7 +759,10 @@ function settingsPayload() {
     support_email: SETTINGS.supportEmail,
     support_mode: SETTINGS.supportMode,
     support_members: SETTINGS.supportMembers.join(", "),
-    poll_interval_ms: SETTINGS.pollIntervalMs
+    poll_interval_ms: SETTINGS.pollIntervalMs,
+    ghost_auth: SETTINGS.ghostAuth,
+    ghost_url: SETTINGS.ghostUrl,
+    ghost_admin_key_configured: Boolean(GHOST_ADMIN_API_KEY)
   }
 }
 
@@ -776,6 +995,9 @@ function contextCardHtml(visitor) {
     [ "Landing page", displayUrl(visitor.page) ],
     [ "Referrer", displayUrl(visitor.referrer) ]
   ]
+  if (visitor.ghostMemberId) {
+    rows.push([ "Ghost", `${escapeHtml(visitor.ghostEmail || "")} · ${escapeHtml(visitor.ghostStatus || "member")}` ])
+  }
   const items = rows.map(([ label, value ]) => `<li><strong>${label}:</strong> ${value}</li>`).join("")
   const name = escapeHtml(visitor.name || "(no name)")
   return `<div class="lexxy-content"><h3>New chat from ${name}</h3><ul>${items}</ul></div>`
@@ -1436,6 +1658,29 @@ async function handleAdmin(req, res, url) {
       }
       updates.poll_interval_ms = String(interval)
     }
+    if (typeof payload.ghost_auth === "string") {
+      const mode = normalizeGhostAuth(payload.ghost_auth)
+      if (!mode) {
+        sendJson(res, 422, { error: "Ghost login must be off, optional, required, or paid." })
+        return
+      }
+      updates.ghost_auth = mode
+    }
+    if (typeof payload.ghost_url === "string") {
+      const rawUrl = payload.ghost_url.trim()
+      const ghostUrl = rawUrl ? normalizeGhostUrl(rawUrl) : ""
+      if (rawUrl && !ghostUrl) {
+        sendJson(res, 422, { error: "Ghost URL must be a valid http(s) address." })
+        return
+      }
+      updates.ghost_url = ghostUrl
+    }
+    const nextGhostAuth = updates.ghost_auth ?? SETTINGS.ghostAuth
+    const nextGhostUrl = updates.ghost_url ?? SETTINGS.ghostUrl
+    if (nextGhostAuth !== "off" && !nextGhostUrl) {
+      sendJson(res, 422, { error: "Set a Ghost URL before enabling Ghost login." })
+      return
+    }
     if (!Object.keys(updates).length) {
       sendJson(res, 422, { error: "no settings to update" })
       return
@@ -1453,6 +1698,9 @@ async function handleAdmin(req, res, url) {
     SETTINGS.supportMode = fresh.supportMode
     SETTINGS.supportMembers = fresh.supportMembers
     SETTINGS.pollIntervalMs = fresh.pollIntervalMs
+    SETTINGS.ghostAuth = fresh.ghostAuth
+    SETTINGS.ghostUrl = fresh.ghostUrl
+    resetGhostCaches()
     scheduleRoomPoll()
     console.log("campfire-support-widget: settings updated")
     sendJson(res, 200, { settings: settingsPayload() })
@@ -1482,6 +1730,9 @@ async function handleAdmin(req, res, url) {
       botName: visitor.botName || null,
       roomId: visitor.roomId || null,
       roomType: visitor.roomType || null,
+      ghostMemberId: visitor.ghostMemberId || null,
+      ghostEmail: visitor.ghostEmail || "",
+      ghostStatus: visitor.ghostStatus || null,
       banned: isVisitorBanned(visitor),
       createdAt: visitor.createdAt,
       lastSeenAt: visitor.lastSeenAt,
@@ -1582,6 +1833,121 @@ const apiServer = http.createServer(async (req, res) => {
       return
     }
 
+    if (pathname === "/api/session" && req.method === "POST") {
+      const ip = clientIp(req)
+      if (isBannedIp(ip)) {
+        sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
+        return
+      }
+      const raw = await readBody(req, 8 * 1024)
+      let payload
+      try {
+        payload = JSON.parse(raw)
+      } catch {
+        sendJson(res, 400, { error: "Something went wrong. Please try again." }, corsHeaders(req))
+        return
+      }
+      if (!payload || typeof payload !== "object") {
+        sendJson(res, 400, { error: "Something went wrong. Please try again." }, corsHeaders(req))
+        return
+      }
+      const mode = SETTINGS.ghostAuth
+      const token = typeof payload.token === "string" ? payload.token.trim() : ""
+      const existingToken = typeof payload.visitorToken === "string" ? payload.visitorToken.trim() : ""
+      const stored = existingToken ? getVisitor(existingToken) : null
+      const anonymous = {
+        token: stored && !isVisitorBanned(stored) ? stored.token : "",
+        mode,
+        widget: SETTINGS.widget,
+        supportEmail: SETTINGS.supportEmail
+      }
+
+      if (!token || mode === "off") {
+        if (mode === "required" || mode === "paid") {
+          if (!ghostConfigured()) {
+            sendJson(res, 503, { error: "Ghost login is not configured.", code: "ghost_not_configured", ...chatConfigPayload() }, corsHeaders(req))
+            return
+          }
+          sendJson(res, 401, { error: "Sign in with your Ghost account to chat.", code: "ghost_login_required", ...chatConfigPayload() }, corsHeaders(req))
+          return
+        }
+        sendJson(res, 200, anonymous, corsHeaders(req))
+        return
+      }
+      if (!ghostConfigured()) {
+        if (mode === "optional") {
+          sendJson(res, 200, anonymous, corsHeaders(req))
+          return
+        }
+        sendJson(res, 503, { error: "Ghost login is not configured.", code: "ghost_not_configured", ...chatConfigPayload() }, corsHeaders(req))
+        return
+      }
+      let identity
+      try {
+        identity = await verifyGhostMemberToken(token)
+      } catch (err) {
+        if (err.status === 502) {
+          if (mode === "optional") {
+            sendJson(res, 200, anonymous, corsHeaders(req))
+            return
+          }
+          sendJson(res, 502, { error: "Could not verify Ghost login. Try again.", code: "ghost_unavailable", ...chatConfigPayload() }, corsHeaders(req))
+          return
+        }
+        if (mode === "optional") {
+          sendJson(res, 200, anonymous, corsHeaders(req))
+          return
+        }
+        sendJson(res, 401, { error: "Sign in with your Ghost account to chat.", code: "ghost_login_required", ...chatConfigPayload() }, corsHeaders(req))
+        return
+      }
+      let member
+      try {
+        member = await lookupGhostMember(identity.email)
+      } catch (err) {
+        if (err.status === 403) {
+          if (mode === "optional") {
+            sendJson(res, 200, anonymous, corsHeaders(req))
+            return
+          }
+          sendJson(res, 401, { error: "Sign in with your Ghost account to chat.", code: "ghost_login_required", ...chatConfigPayload() }, corsHeaders(req))
+          return
+        }
+        console.warn("campfire-support-widget: ghost member lookup failed:", err.message)
+        if (mode === "optional") {
+          sendJson(res, 200, anonymous, corsHeaders(req))
+          return
+        }
+        sendJson(res, 502, { error: "Could not verify Ghost membership. Try again.", code: "ghost_unavailable", ...chatConfigPayload() }, corsHeaders(req))
+        return
+      }
+      if (mode === "paid" && !GHOST_PAID_STATUSES.has(member.status)) {
+        sendJson(res, 403, { error: "This chat is for paid members.", code: "ghost_paid_required", ...chatConfigPayload() }, corsHeaders(req))
+        return
+      }
+      let visitor = Object.values(state.visitors).find((candidate) => candidate.ghostMemberId && candidate.ghostMemberId === member.id)
+      if (!visitor && existingToken) {
+        const candidate = getVisitor(existingToken)
+        if (candidate && !candidate.ghostMemberId && !isVisitorBanned(candidate)) visitor = candidate
+      }
+      if (!visitor) visitor = createVisitor(ip)
+      else touchVisitor(visitor, ip)
+      if (isVisitorBanned(visitor)) {
+        sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
+        return
+      }
+      applyVisitorGhost(visitor, member)
+      saveState()
+      sendJson(res, 200, {
+        token: visitor.token,
+        name: visitor.name || "",
+        email: visitor.email || "",
+        ghost: { name: member.name, email: member.email, status: member.status },
+        ...chatConfigPayload()
+      }, corsHeaders(req))
+      return
+    }
+
     if (pathname === "/api/messages" && req.method === "GET") {
       const ip = clientIp(req)
       if (isBannedIp(ip)) {
@@ -1594,6 +1960,11 @@ const apiServer = http.createServer(async (req, res) => {
         return
       }
       if (applyVisitorMeta(visitor, req, null)) saveState()
+      const gate = visitorGhostGate(visitor)
+      if (gate) {
+        sendJson(res, gate.status, { error: gate.error, code: gate.code, ...chatConfigPayload() }, corsHeaders(req))
+        return
+      }
       if (SETTINGS.supportMode === "rooms" && visitor.roomId) {
         try {
           await syncVisitor(visitor)
@@ -1681,6 +2052,11 @@ const apiServer = http.createServer(async (req, res) => {
         return
       }
       if (applyVisitorMeta(visitor, req, payload)) saveState()
+      const gate = visitorGhostGate(visitor)
+      if (gate) {
+        sendJson(res, gate.status, { error: gate.error, code: gate.code, ...chatConfigPayload() }, corsHeaders(req))
+        return
+      }
       if (visitor.name) {
         sendJson(res, 409, { error: "name already set", name: visitor.name }, corsHeaders(req))
         return
@@ -1715,6 +2091,11 @@ const apiServer = http.createServer(async (req, res) => {
       const visitor = getVisitor(visitorToken(req, url))
       if (!visitor || isBannedIp(ip) || isVisitorBanned(visitor)) {
         sendEmpty(res, 403)
+        return
+      }
+      const gate = visitorGhostGate(visitor)
+      if (gate) {
+        sendJson(res, gate.status, { error: gate.error, code: gate.code, ...chatConfigPayload() }, corsHeaders(req))
         return
       }
       touchVisitor(visitor, ip)
@@ -1769,6 +2150,11 @@ const apiServer = http.createServer(async (req, res) => {
         return
       }
       if (applyVisitorMeta(visitor, req, payload)) saveState()
+      const gate = visitorGhostGate(visitor)
+      if (gate) {
+        sendJson(res, gate.status, { error: gate.error, code: gate.code, ...chatConfigPayload() }, corsHeaders(req))
+        return
+      }
       if (!visitor.name && !visitor.roomId && typeof payload.name === "string") {
         const name = cleanName(payload.name)
         if (name) {

@@ -4,7 +4,8 @@
   const settingsForm = document.getElementById("settings-form")
   const settingsSave = document.getElementById("settings-save")
   const settingsStatus = document.getElementById("settings-status")
-  const FIELDS = [ "title", "subtitle", "launcher", "greeting", "support_email", "support_mode", "support_members", "poll_interval_ms" ]
+  const FIELDS = [ "title", "subtitle", "launcher", "greeting", "support_email", "support_mode", "support_members", "poll_interval_ms", "ghost_auth", "ghost_url" ]
+  const ghostKeyStatus = document.getElementById("ghost-key-status")
 
   function setMessage(text, kind) {
     settingsStatus.textContent = text || ""
@@ -26,6 +27,11 @@
     for (const key of FIELDS) {
       const field = settingsForm.elements.namedItem(key)
       if (field && settings[key] !== undefined) field.value = settings[key] || ""
+    }
+    if (ghostKeyStatus && settings.ghost_admin_key_configured !== undefined) {
+      ghostKeyStatus.textContent = settings.ghost_admin_key_configured
+        ? "Ghost Admin API key is configured on the bridge."
+        : "GHOST_ADMIN_API_KEY is not set in the bridge environment yet; Ghost login will not work until it is."
     }
   }
 

@@ -40,7 +40,8 @@ flowchart LR
 - **Agent-only context card.** Immediately after creating the room, the bot
   posts a first rich-text message before the visitor's own, visible only in
   that DM: a heading `New chat from <name>` and a bulleted list with Chat ID,
-  Email, IP, Language, Timezone, Browser, Landing page, and Referrer. The bridge does
+  Email, IP, Language, Timezone, Browser, Landing page, and Referrer (plus a
+  `Ghost: <email> · <status>` row when the visitor signed in with Ghost). The bridge does
   not add this message to the visitor's history, and the widget hides
   bot-authored messages, so the customer never sees it. The card is posted as
   HTML through the bot API (Campfire stores and renders it as rich text) with
@@ -217,12 +218,13 @@ Add one script tag to the site; the widget derives the bridge URL from its own
 
 **Settings page:** open `/admin/settings` on the bridge (for example
 `https://chat.example.com/admin/settings`) and edit widget copy, support email,
-and routing (support mode, support members, poll interval) in the form. Saved
-changes apply immediately (widget copy on the next widget load, routing on
-new conversations or the next poll tick) and are written back to `config.yml`;
-no restart or rebuild needed. The page and its `GET/POST /admin/settings.json`
-endpoints are **unauthenticated for now** — keep the bridge private or put
-reverse-proxy auth in front of `/admin/settings*` before exposing it publicly.
+routing (support mode, support members, poll interval), and Ghost member login
+(member access, Ghost URL) in the form. Saved changes apply immediately (widget
+copy on the next widget load, routing on new conversations or the next poll
+tick) and are written back to `config.yml`; no restart or rebuild needed. The
+page and its `GET/POST /admin/settings.json` endpoints are **unauthenticated
+for now** — keep the bridge private or put reverse-proxy auth in front of
+`/admin/settings*` before exposing it publicly.
 
 You can still edit `config.yml` at the bridge root by hand — no code changes,
 no rebuild. The included `docker-compose.yml` mounts it read-write into the
@@ -240,26 +242,32 @@ support_email: support@example.com
 support_mode: rooms
 support_members: John, Sarah
 poll_interval_ms: 3000
+
+ghost_auth: off
+ghost_url: ""
 ```
 
-| Key                | Default                                             | Purpose                                                                                               |
-| ------------------ | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `title`            | `Support`                                           | Header title                                                                                          |
-| `subtitle`         | `We usually reply in a few minutes`                 | Header subtitle before a visitor introduces themselves                                                |
-| `launcher`         | `Chat with us`                                      | Launcher button label                                                                                 |
-| `greeting`         | `Send us a message and we'll get back to you here.` | Empty-chat hint                                                                                       |
-| `support_email`    | unset                                               | Support email shown as a `mailto:` link in the header; blank hides it (falls back to `SUPPORT_EMAIL`) |
-| `support_mode`     | `direct`                                            | `direct` = Ping with signed-in admin; `rooms` = closed room shared with `support_members`             |
-| `support_members`  | unset                                               | Rooms mode only: comma-separated Campfire display names or numeric user ids added to each new room    |
-| `poll_interval_ms` | `3000`                                              | Rooms mode only: how often active rooms are polled for agent replies (1000–60000 ms)                  |
+| Key                | Default                                             | Purpose                                                                                                |
+| ------------------ | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `title`            | `Support`                                           | Header title                                                                                           |
+| `subtitle`         | `We usually reply in a few minutes`                 | Header subtitle before a visitor introduces themselves                                                 |
+| `launcher`         | `Chat with us`                                      | Launcher button label                                                                                  |
+| `greeting`         | `Send us a message and we'll get back to you here.` | Empty-chat hint                                                                                        |
+| `support_email`    | unset                                               | Support email shown as a `mailto:` link in the header; blank hides it (falls back to `SUPPORT_EMAIL`)  |
+| `support_mode`     | `direct`                                            | `direct` = Ping with signed-in admin; `rooms` = closed room shared with `support_members`              |
+| `support_members`  | unset                                               | Rooms mode only: comma-separated Campfire display names or numeric user ids added to each new room     |
+| `poll_interval_ms` | `3000`                                              | Rooms mode only: how often active rooms are polled for agent replies (1000–60000 ms)                   |
+| `ghost_auth`       | `off`                                               | Ghost member login: `off`, `optional`, `required` (members only), or `paid` (paid/comped members only) |
+| `ghost_url`        | unset                                               | Ghost site origin, e.g. `https://blog.example.com`; required when `ghost_auth` is not `off`            |
 
 Values are bounded (title 60, subtitle 120, launcher 40, greeting 200
 characters); `support_email` must look like an email address or it is ignored.
 Blank values fall back to the defaults above, or to `SUPPORT_EMAIL` for the
 email. `support_mode` accepts `direct` or `rooms`; `poll_interval_ms` must be
-an integer between 1000 and 60000. Unknown keys are ignored and malformed
-lines are logged and skipped. Set `CONFIG_FILE=/path/to/file.yml` to read a
-different file.
+an integer between 1000 and 60000. `ghost_auth` accepts `off`, `optional`,
+`required`, or `paid`; `ghost_url` must be a valid http(s) URL. Unknown keys
+are ignored and malformed lines are logged and skipped. Set
+`CONFIG_FILE=/path/to/file.yml` to read a different file.
 
 ### Per-embed overrides
 
@@ -386,7 +394,7 @@ The admin API is available when `ADMIN_TOKEN` is set and uses
 `Authorization: Bearer <ADMIN_TOKEN>`:
 
 ```sh
-# List known visitors (token, chatId, name, email, ip, ips, language, timezone, browser, userAgent, page, referrer, bot, room, roomType, messages, banned)
+# List known visitors (token, chatId, name, email, ip, ips, language, timezone, browser, userAgent, page, referrer, bot, room, roomType, ghostMemberId, ghostEmail, ghostStatus, messages, banned)
 curl -H "Authorization: Bearer $ADMIN_TOKEN" https://chat.example.com/admin/visitors
 
 # Ban an IP
@@ -467,27 +475,75 @@ room they were created with. Adding or removing `support_members` affects
 rooms created after the change; update existing rooms in Campfire if needed.
 Both values live in `config.yml` and can be edited from `/admin/settings`.
 
+## Ghost member login
+
+Ghost members can sign in to the widget automatically when it is embedded on
+their Ghost site. Set `ghost_auth` (and `ghost_url`) in `config.yml` or the
+settings page, and set `GHOST_ADMIN_API_KEY` in the bridge environment (Ghost
+Admin → Settings → Integrations → Add custom integration → Admin API key, format
+`<id>:<secret>`).
+
+| `ghost_auth` | Anonymous visitors       | Signed-in Ghost members                          | Paid/comped members only |
+| ------------ | ------------------------ | ------------------------------------------------ | ------------------------ |
+| `off`        | Allowed                  | Treated as anonymous                             | —                        |
+| `optional`   | Allowed                  | Auto-login, name/email prefilled, no name prompt | —                        |
+| `required`   | Blocked (sign-in prompt) | Auto-login                                       | —                        |
+| `paid`       | Blocked (sign-in prompt) | Free members blocked                             | Auto-login               |
+
+How it works:
+
+1. The widget (on the Ghost site) asks `/members/api/session` for Ghost's
+   short-lived member session token (same-origin, cookies included). Signed-out
+   visitors get no token; non-Ghost pages simply fall through to anonymous chat.
+2. With a token, the widget calls `POST /api/session` on the bridge. The bridge
+   verifies the RS512 JWT against `${ghost_url}/members/.well-known/jwks.json`
+   (issuer/audience `${ghost_url}/members/api`, `members:identity` scope), then
+   looks up the member through the Ghost Admin API for name, email, and status.
+3. The bridge maps the Ghost member ID to a visitor record (reusing an existing
+   anonymous visitor in that browser when possible) and returns its visitor
+   token. Name and email are set from Ghost, so the intro/name prompt is skipped,
+   and `Chatting as <name>` appears in the header.
+4. In `required`/`paid` modes, `/api/messages`, `/api/name`, and `/api/events`
+   reject anonymous or ineligible visitors with a `ghost_login_required` /
+   `ghost_paid_required` code. The widget shows a "Sign in with Ghost" gate
+   (opens Ghost Portal at `#/portal/`) and a Retry button. Ghost membership is
+   re-checked on session exchange/page load; the member lookup cache is 5
+   minutes.
+5. The context card and `/admin/visitors` include the Ghost email and status.
+
+Notes and limits:
+
+- The widget must be embedded on the Ghost site origin so `/members/api/session`
+  works; on another domain it cannot read the member cookie and behaves as
+  anonymous/blocked according to `ghost_auth`.
+- Only `paid` and `comped` Ghost statuses count as paid members.
+- Ghost **Staff Access Tokens** are a different mechanism: each staff user can
+  generate a per-user Admin API token on their Ghost profile, which the API
+  treats like an admin key with that user's role permissions. They are not a
+  visitor login and are not used by the widget.
+
 ## Configuration
 
-| Variable                  | Default                                       | Purpose                                                                                                     |
-| ------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `CAMPFIRE_URL`            | `http://camp.localhost`                       | Campfire base URL. `*.localhost` goes through `once-proxy`; other URLs are dialed directly                  |
-| `CAMPFIRE_ADMIN_EMAIL`    | —                                             | Administrator account the bridge signs in as (the support agent)                                            |
-| `CAMPFIRE_ADMIN_PASSWORD` | —                                             | Password for that account                                                                                   |
-| `CAMPFIRE_ADMIN_COOKIE`   | —                                             | Alternative to email + password: raw `session_token`/`_campfire_session` cookie string                      |
-| `PUBLIC_URL`              | `http://localhost:<API_PORT>`                 | Base URL Campfire uses to reach `/webhook`; also used in bot webhook URLs                                   |
-| `WEBHOOK_TOKEN`           | unset                                         | When set, `POST /webhook` requires `?token=<same value>`                                                    |
-| `ADMIN_TOKEN`             | unset                                         | Bearer token for `/admin/bans` and `/admin/visitors`; unset disables those admin endpoints                  |
-| `SUPPORT_EMAIL`           | unset                                         | Fallback support email (`mailto:` link in the widget header) when `config.yml` leaves `support_email` blank |
-| `CONFIG_FILE`             | `./config.yml`                                | Operator-editable YAML file for widget copy, support email, and routing settings                            |
-| `TRUST_PROXY`             | `0`                                           | Number of trusted reverse proxies; `1` reads the client IP from `X-Forwarded-For`                           |
-| `API_PORT`                | `4321`                                        | Bridge port: widget, API, SSE, webhook, admin                                                               |
-| `SITE_PORT`               | `4322`                                        | Demo storefront port (ignore in production)                                                                 |
-| `SITE_ORIGINS`            | `http://localhost:4322,http://127.0.0.1:4322` | Comma-separated browser origins allowed to call `/api/*` and open `/api/events`                             |
-| `ONCE_PROXY_HOST`         | `once-proxy`                                  | Local Once proxy host, used only for `*.localhost` Campfire URLs                                            |
-| `ONCE_PROXY_PORT`         | `80`                                          | Local Once proxy port                                                                                       |
-| `PUBLIC_DIR`              | `./public`                                    | Where `widget.js` and the demo site live                                                                    |
-| `DATA_DIR`                | `./data`                                      | Where the bridge persists `state.json` (visitors, conversations, bans)                                      |
+| Variable                  | Default                                       | Purpose                                                                                                            |
+| ------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `CAMPFIRE_URL`            | `http://camp.localhost`                       | Campfire base URL. `*.localhost` goes through `once-proxy`; other URLs are dialed directly                         |
+| `CAMPFIRE_ADMIN_EMAIL`    | —                                             | Administrator account the bridge signs in as (the support agent)                                                   |
+| `CAMPFIRE_ADMIN_PASSWORD` | —                                             | Password for that account                                                                                          |
+| `CAMPFIRE_ADMIN_COOKIE`   | —                                             | Alternative to email + password: raw `session_token`/`_campfire_session` cookie string                             |
+| `PUBLIC_URL`              | `http://localhost:<API_PORT>`                 | Base URL Campfire uses to reach `/webhook`; also used in bot webhook URLs                                          |
+| `WEBHOOK_TOKEN`           | unset                                         | When set, `POST /webhook` requires `?token=<same value>`                                                           |
+| `ADMIN_TOKEN`             | unset                                         | Bearer token for `/admin/bans` and `/admin/visitors`; unset disables those admin endpoints                         |
+| `SUPPORT_EMAIL`           | unset                                         | Fallback support email (`mailto:` link in the widget header) when `config.yml` leaves `support_email` blank        |
+| `GHOST_ADMIN_API_KEY`     | unset                                         | Ghost integration Admin API key (`<id>:<secret>`); required for Ghost member logins when `ghost_auth` is not `off` |
+| `CONFIG_FILE`             | `./config.yml`                                | Operator-editable YAML file for widget copy, support email, and routing settings                                   |
+| `TRUST_PROXY`             | `0`                                           | Number of trusted reverse proxies; `1` reads the client IP from `X-Forwarded-For`                                  |
+| `API_PORT`                | `4321`                                        | Bridge port: widget, API, SSE, webhook, admin                                                                      |
+| `SITE_PORT`               | `4322`                                        | Demo storefront port (ignore in production)                                                                        |
+| `SITE_ORIGINS`            | `http://localhost:4322,http://127.0.0.1:4322` | Comma-separated browser origins allowed to call `/api/*` and open `/api/events`                                    |
+| `ONCE_PROXY_HOST`         | `once-proxy`                                  | Local Once proxy host, used only for `*.localhost` Campfire URLs                                                   |
+| `ONCE_PROXY_PORT`         | `80`                                          | Local Once proxy port                                                                                              |
+| `PUBLIC_DIR`              | `./public`                                    | Where `widget.js` and the demo site live                                                                           |
+| `DATA_DIR`                | `./data`                                      | Where the bridge persists `state.json` (visitors, conversations, bans)                                             |
 
 ## Deployment notes
 
@@ -554,13 +610,16 @@ Both values live in `config.yml` and can be edited from `/admin/settings`.
   finished conversations. A browser that still had the old
   `campfire-visitor-token` storage key starts a fresh conversation under the
   renamed `support-chat-token` key.
-- **Visitor identity is a browser token + IP + self-reported name/email.** The
-  name and optional email are whatever the visitor typed once at the start of
-  the chat, so treat them as a label, not proof; the chat ID in the widget
-  header is the stable reference for that conversation, while clearing
-  `localStorage` starts a new one (same IP, new bot/room) unless the IP is
-  banned. Verified identities (Ghost members, WordPress users) would need a
-  signed token checked by the bridge.
+- **Visitor identity is a browser token + IP + self-reported name/email, or a
+  verified Ghost member when member login is enabled.** Anonymous names and
+  emails are whatever the visitor typed once at the start of the chat, so treat
+  them as a label, not proof; the chat ID in the widget header is the stable
+  reference for that conversation, while clearing `localStorage` starts a new
+  one (same IP, new bot/room) unless the IP is banned. Ghost members are proven
+  by a signed Ghost JWT checked against the site's JWKS and looked up via the
+  Admin API; Ghost login requires the widget to run on the Ghost site origin.
+  Other verified identities (WordPress users, etc.) would need a similar signed
+  token checked by the bridge.
 - **Persistence is one JSON file**, capped at the last 200 messages per
   visitor. Use SQLite/Postgres for serious volume.
 - **Visitor uploads, typing indicators, and presence** are not implemented;

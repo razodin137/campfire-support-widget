@@ -60,6 +60,26 @@
         </fieldset>
 
         <fieldset>
+          <legend>Ghost member login</legend>
+          <div class="field">
+            <label for="setting-ghost-auth">Member access</label>
+            <span class="hint">Off keeps anonymous chat. Optional auto-signs-in Ghost members and still allows anonymous visitors. Members only and Paid members only restrict chat to signed-in Ghost members (paid/comped for paid-only).</span>
+            <select id="setting-ghost-auth" name="ghost_auth">
+              <option value="off">Off (anonymous)</option>
+              <option value="optional">Optional (auto-login members)</option>
+              <option value="required">Members only</option>
+              <option value="paid">Paid members only</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="setting-ghost-url">Ghost URL</label>
+            <span class="hint">Your Ghost site origin, for example https://blog.example.com. Required when member access is not off. The widget must be embedded on that Ghost site so members can be detected.</span>
+            <input id="setting-ghost-url" name="ghost_url" type="url" maxlength="300" placeholder="https://blog.example.com" spellcheck="false">
+            <span class="hint" id="ghost-key-status"></span>
+          </div>
+        </fieldset>
+
+        <fieldset>
           <legend>Contact</legend>
           <div class="field">
             <label for="setting-email">Support email</label>
