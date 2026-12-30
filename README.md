@@ -50,6 +50,13 @@ flowchart LR
   players, and other files show as links. The URLs are Campfire's signed Active
   Storage URLs. Agent messages already stored before this support existed are
   enriched on bridge startup.
+- **Agent avatars.** The same message HTML carries the agent's Campfire avatar
+  URL. Campfire avatar URLs require a signed-in session, so the bridge proxies
+  them at `GET /api/avatar?path=...` (restricted to Campfire's
+  `/users/.../avatar` paths, cached for 30 minutes) and the widget shows a
+  small circular avatar beside each agent bubble. A different agent replying
+  brings a different avatar; messages without one fall back to the agent's
+  initial.
 - **Why not embed Campfire directly?** Campfire has no guest access or
   embeddable UI, and its session cookie is SameSite=Lax. Signing visitors into
   your team's Campfire account would expose the rest of the workspace. Bot keys
@@ -300,7 +307,8 @@ spam, not as the only defense; rate-limit at your reverse proxy too.
 - **Attachments load from Campfire.** Image, audio, and video URLs point at
   `CAMPFIRE_URL`'s `/rails/active_storage/...`; visitors' browsers must be able
   to reach that origin (true for any public Campfire deployment). The bridge
-  does not proxy attachment bytes.
+  does not proxy attachment bytes; agent avatars are proxied through
+  `/api/avatar` because Campfire's avatar endpoint requires a session.
 - **Protect the webhook and admin API.** Set `WEBHOOK_TOKEN` and register the
   bot webhook URLs with the matching `?token=` (the bridge does this itself),
   and set `ADMIN_TOKEN` before exposing `/admin/*`.

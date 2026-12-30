@@ -72,6 +72,8 @@ const LT_ENTITY_RE = /&lt;/g
 const GT_ENTITY_RE = /&gt;/g
 const AMP_ENTITY_RE = /&amp;/g
 const AGENT_MESSAGE_ID_RE = /^c-\d+$/
+const DIGITS_RE = /^\d+$/
+const AVATAR_PATH_RE = /^\/users\/[^/]+\/avatar$/
 const MAX_NAME_LENGTH = 40
 const BOT_EDIT_PAGE_RE = /\/account\/bots\/\d+\/edit/
 
@@ -104,6 +106,7 @@ function saveState() {
 
 const clientsByVisitor = new Map()
 const provisioning = new Map()
+const avatarCache = new Map()
 
 function sendToVisitor(token, event, data) {
   const clients = clientsByVisitor.get(token)
@@ -511,6 +514,55 @@ function campfireAssetUrl(value) {
   }
 }
 
+function normalizeAvatarPath(value) {
+  const raw = String(value || "").trim()
+  if (!raw) return ""
+  try {
+    const url = new URL(raw, `${CAMPFIRE_URL}/`)
+    const base = new URL(CAMPFIRE_URL)
+    if (url.origin !== base.origin || !AVATAR_PATH_RE.test(url.pathname)) return ""
+    const version = url.searchParams.get("v")
+    const query = version && DIGITS_RE.test(version) ? `?v=${version}` : ""
+    return `${url.pathname}${query}`
+  } catch {
+    return ""
+  }
+}
+
+function avatarProxyUrl(avatarPath) {
+  return `/api/avatar?path=${encodeURIComponent(avatarPath)}`
+}
+
+/** Campfire's message HTML includes the creator's avatar image. */
+function parseAvatar(block) {
+  const marker = block.indexOf("message__avatar")
+  if (marker === -1) return ""
+  const end = block.indexOf("</figure>", marker)
+  const figure = block.slice(marker, end === -1 ? marker + 1000 : end)
+  const srcMatch = figure.match(SRC_ATTR_RE)
+  if (!srcMatch) return ""
+  const avatarPath = normalizeAvatarPath(decodeHtml(srcMatch[1]))
+  return avatarPath ? avatarProxyUrl(avatarPath) : ""
+}
+
+async function fetchCampfireAvatar(avatarPath) {
+  const cached = avatarCache.get(avatarPath)
+  if (cached && cached.expiresAt > Date.now()) return cached
+  let res = await campfireRequest(`${CAMPFIRE_URL}${avatarPath}`, { headers: { cookie: await adminCookie() } })
+  if (res.status === 302 && SESSION_PATH_RE.test(res.location)) {
+    resetAdminSession()
+    res = await campfireRequest(`${CAMPFIRE_URL}${avatarPath}`, { headers: { cookie: await adminCookie() } })
+  }
+  if (res.status !== 200) throw new Error(`campfire avatar fetch failed (${res.status})`)
+  const entry = {
+    contentType: res.headers["content-type"] || "application/octet-stream",
+    body: res.body,
+    expiresAt: Date.now() + 30 * 60 * 1000
+  }
+  avatarCache.set(avatarPath, entry)
+  return entry
+}
+
 function parseAttachment(block) {
   const shareFile = block.match(WEB_SHARE_FILE_RE)
   const blobUrl = campfireAssetUrl(shareFile ? shareFile[1] : "")
@@ -570,30 +622,42 @@ async function fetchRoomHtml(visitor) {
   return res.status === 200 ? res.body.toString("utf8") : ""
 }
 
-async function lookupAttachment(visitor, messageId) {
+async function lookupMessageExtras(visitor, messageId) {
   const html = await fetchRoomHtml(visitor)
-  if (!html) return null
-  return parseAttachment(messageBlock(html, messageId))
+  if (!html) return { attachment: null, avatar: "" }
+  const block = messageBlock(html, messageId)
+  if (!block) return { attachment: null, avatar: "" }
+  return { attachment: parseAttachment(block), avatar: parseAvatar(block) }
 }
 
 async function backfillVisitor(visitor) {
   if (!visitor.roomId || !visitor.botKey) return
-  const pending = visitor.messages.filter((message) => message.role === "agent" && !message.attachment && AGENT_MESSAGE_ID_RE.test(message.id))
+  const pending = visitor.messages.filter((message) => message.role === "agent" && AGENT_MESSAGE_ID_RE.test(message.id) && !message.avatar)
   if (!pending.length) return
   const html = await fetchRoomHtml(visitor)
   if (!html) return
   let changed = false
   for (const message of pending) {
-    const attachment = parseAttachment(messageBlock(html, message.id.slice(2)))
-    if (attachment) {
-      message.attachment = attachment
-      if (!attachment.filename || message.body === attachment.filename) message.body = ""
-      changed = true
+    const block = messageBlock(html, message.id.slice(2))
+    if (block) {
+      const avatar = parseAvatar(block)
+      if (avatar) {
+        message.avatar = avatar
+        changed = true
+      }
+      if (!message.attachment) {
+        const attachment = parseAttachment(block)
+        if (attachment) {
+          message.attachment = attachment
+          if (!attachment.filename || message.body === attachment.filename) message.body = ""
+          changed = true
+        }
+      }
     }
   }
   if (changed) {
     saveState()
-    console.log(`campfire-support-widget: backfilled attachments for visitor ${visitor.token.slice(0, 8)}`)
+    console.log(`campfire-support-widget: backfilled message details for visitor ${visitor.token.slice(0, 8)}`)
   }
 }
 
@@ -730,6 +794,28 @@ const apiServer = http.createServer(async (req, res) => {
         return
       }
       sendJson(res, 200, { token: visitor.token, name: visitor.name || "", messages: visitor.messages }, corsHeaders(req))
+      return
+    }
+
+    if (pathname === "/api/avatar" && req.method === "GET") {
+      const avatarPath = normalizeAvatarPath(url.searchParams.get("path"))
+      if (!avatarPath) {
+        sendEmpty(res, 404)
+        return
+      }
+      try {
+        const avatar = await fetchCampfireAvatar(avatarPath)
+        res.writeHead(200, {
+          "content-type": avatar.contentType,
+          "content-length": avatar.body.length,
+          "cache-control": "public, max-age=1800",
+          ...corsHeaders(req)
+        })
+        res.end(avatar.body)
+      } catch (err) {
+        console.warn("avatar fetch failed:", err.message)
+        sendEmpty(res, 404)
+      }
       return
     }
 
@@ -901,13 +987,14 @@ const apiServer = http.createServer(async (req, res) => {
 
       if (payload.message && payload.message.id != null) {
         try {
-          const attachment = await lookupAttachment(visitor, payload.message.id)
+          const { attachment, avatar } = await lookupMessageExtras(visitor, payload.message.id)
+          if (avatar) message.avatar = avatar
           if (attachment) {
             message.attachment = attachment
             if (!attachment.filename || message.body === attachment.filename) message.body = ""
           }
         } catch (err) {
-          console.warn(`attachment lookup failed for message ${payload.message.id}:`, err.message)
+          console.warn(`message lookup failed for message ${payload.message.id}:`, err.message)
         }
       }
 

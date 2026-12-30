@@ -88,6 +88,15 @@
     }
     .bubble.visitor { align-self: flex-end; background: #1f2937; color: #fff; border-bottom-right-radius: 4px; }
     .bubble.agent { align-self: flex-start; background: #e5e7eb; color: #111827; border-bottom-left-radius: 4px; }
+    .bubble-row { display: flex; align-items: flex-start; gap: 8px; align-self: flex-start; max-width: 94%; }
+    .bubble-row .bubble { max-width: 100%; }
+    .avatar {
+      width: 24px; height: 24px; border-radius: 50%; flex: 0 0 24px;
+      margin-top: 2px; object-fit: cover; overflow: hidden;
+      background: #e5e7eb; color: #374151;
+      display: flex; align-items: center; justify-content: center;
+      font: 600 10px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
     .meta { font-size: 10px; opacity: 0.65; margin-bottom: 2px; }
     .attachment-image { display: block; max-width: 100%; height: auto; border-radius: 8px; }
     .attachment-audio { display: block; width: 230px; max-width: 100%; }
@@ -338,18 +347,43 @@
     return link
   }
 
+  function initialsAvatar(label) {
+    const avatar = document.createElement("span")
+    avatar.className = "avatar"
+    avatar.setAttribute("aria-hidden", "true")
+    avatar.textContent = (label.trim().charAt(0) || "?").toUpperCase()
+    return avatar
+  }
+
+  function renderAvatar(author, avatarPath) {
+    const label = String(author || "Support").trim()
+    if (avatarPath) {
+      const img = document.createElement("img")
+      img.className = "avatar"
+      img.src = avatarPath.startsWith("http") ? avatarPath : `${base}${avatarPath}`
+      img.alt = label
+      img.loading = "lazy"
+      img.addEventListener("error", () => {
+        if (img.parentNode) img.replaceWith(initialsAvatar(label))
+      })
+      return img
+    }
+    return initialsAvatar(label)
+  }
+
   function append(message) {
     if (!message || !message.id || rendered.has(message.id)) return
     rendered.add(message.id)
     const empty = log.querySelector(".empty")
     if (empty) empty.remove()
 
+    const isAgent = message.role === "agent"
     const bubble = document.createElement("div")
-    bubble.className = `bubble ${message.role === "agent" ? "agent" : "visitor"}`
+    bubble.className = `bubble ${isAgent ? "agent" : "visitor"}`
     const meta = document.createElement("div")
     meta.className = "meta"
     const time = new Date(message.at || Date.now()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-    const author = message.role === "visitor" ? (visitorName || message.author || "You") : (message.author || "")
+    const author = isAgent ? (message.author || "") : (visitorName || message.author || "You")
     meta.textContent = `${author} · ${time}`
     bubble.appendChild(meta)
     if (message.body) {
@@ -359,10 +393,18 @@
     }
     const attachment = renderAttachment(message.attachment)
     if (attachment) bubble.appendChild(attachment)
-    log.appendChild(bubble)
+    if (isAgent) {
+      const row = document.createElement("div")
+      row.className = "bubble-row agent"
+      row.appendChild(renderAvatar(message.author || "Support", message.avatar))
+      row.appendChild(bubble)
+      log.appendChild(row)
+    } else {
+      log.appendChild(bubble)
+    }
     scrollToBottom()
 
-    if (!open && message.role === "agent") setUnread(unread + 1)
+    if (!open && isAgent) setUnread(unread + 1)
   }
 
   function loadHistory() {
