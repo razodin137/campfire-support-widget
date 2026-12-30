@@ -622,6 +622,20 @@ async function fetchRoomHtml(visitor) {
   return res.status === 200 ? res.body.toString("utf8") : ""
 }
 
+async function fetchRoomMessagesJson(visitor) {
+  const res = await campfireRequest(
+    `${CAMPFIRE_URL}/rooms/${visitor.roomId}/${visitor.botKey}/messages.json`,
+    { timeout: 4000 }
+  )
+  if (res.status !== 200) return []
+  try {
+    const parsed = JSON.parse(res.body.toString("utf8"))
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
 async function lookupMessageExtras(visitor, messageId) {
   const html = await fetchRoomHtml(visitor)
   if (!html) return { attachment: null, avatar: "" }
@@ -632,29 +646,48 @@ async function lookupMessageExtras(visitor, messageId) {
 
 async function backfillVisitor(visitor) {
   if (!visitor.roomId || !visitor.botKey) return
-  const pending = visitor.messages.filter((message) => message.role === "agent" && AGENT_MESSAGE_ID_RE.test(message.id) && !message.avatar)
-  if (!pending.length) return
-  const html = await fetchRoomHtml(visitor)
-  if (!html) return
+  const agentMessages = visitor.messages.filter((message) => message.role === "agent" && AGENT_MESSAGE_ID_RE.test(message.id))
+  const pendingDetails = agentMessages.filter((message) => !message.avatar)
+  const pendingHtml = agentMessages.filter((message) => typeof message.html !== "string")
+  if (!pendingDetails.length && !pendingHtml.length) return
   let changed = false
-  for (const message of pending) {
-    const block = messageBlock(html, message.id.slice(2))
-    if (block) {
-      const avatar = parseAvatar(block)
-      if (avatar) {
-        message.avatar = avatar
-        changed = true
-      }
-      if (!message.attachment) {
-        const attachment = parseAttachment(block)
-        if (attachment) {
-          message.attachment = attachment
-          if (!attachment.filename || message.body === attachment.filename) message.body = ""
-          changed = true
+
+  if (pendingDetails.length) {
+    const html = await fetchRoomHtml(visitor)
+    if (html) {
+      for (const message of pendingDetails) {
+        const block = messageBlock(html, message.id.slice(2))
+        if (block) {
+          const avatar = parseAvatar(block)
+          if (avatar) {
+            message.avatar = avatar
+            changed = true
+          }
+          if (!message.attachment) {
+            const attachment = parseAttachment(block)
+            if (attachment) {
+              message.attachment = attachment
+              if (!attachment.filename || message.body === attachment.filename) message.body = ""
+              changed = true
+            }
+          }
         }
       }
     }
   }
+
+  if (pendingHtml.length) {
+    const remoteMessages = await fetchRoomMessagesJson(visitor)
+    const byId = new Map(remoteMessages.map((remote) => [ String(remote.id), remote ]))
+    for (const message of pendingHtml) {
+      const remote = byId.get(message.id.slice(2))
+      if (remote) {
+        message.html = remote.body && typeof remote.body.html === "string" ? remote.body.html : ""
+        changed = true
+      }
+    }
+  }
+
   if (changed) {
     saveState()
     console.log(`campfire-support-widget: backfilled message details for visitor ${visitor.token.slice(0, 8)}`)
@@ -984,6 +1017,10 @@ const apiServer = http.createServer(async (req, res) => {
         body,
         at: Date.now()
       }
+      const rawHtml = payload.message && payload.message.body && typeof payload.message.body.html === "string"
+        ? payload.message.body.html
+        : ""
+      if (rawHtml.trim()) message.html = rawHtml
 
       if (payload.message && payload.message.id != null) {
         try {

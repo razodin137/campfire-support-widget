@@ -57,6 +57,15 @@ flowchart LR
   small circular avatar beside each agent bubble. A different agent replying
   brings a different avatar; messages without one fall back to the agent's
   initial.
+- **Message formatting.** The webhook's rich HTML is stored on each agent
+  message and rendered in the widget after client-side sanitizing: headings,
+  bold, italic, strikethrough, underline, lists, blockquotes, inline code,
+  code blocks, horizontal rules, and links survive. Only an allowlisted tag set
+  is kept, `href` is limited to `http`/`https`/`mailto` with `target="_blank"`
+  and `rel="noopener noreferrer"`, and scripts, styles, embeds, media, event
+  handlers, and unknown attributes are dropped; plain text remains the
+  fallback. Messages stored before this support are enriched on startup via
+  the bot JSON API. Visitor messages are sent and shown as plain text.
 - **Why not embed Campfire directly?** Campfire has no guest access or
   embeddable UI, and its session cookie is SameSite=Lax. Signing visitors into
   your team's Campfire account would expose the rest of the workspace. Bot keys
@@ -334,7 +343,8 @@ spam, not as the only defense; rate-limit at your reverse proxy too.
 - **Persistence is one JSON file**, capped at the last 200 messages per
   visitor. Use SQLite/Postgres for serious volume.
 - **Visitor uploads, typing indicators, and presence** are not implemented;
-  only agent-sent attachments are rendered in the widget.
+  only agent-sent attachments are rendered in the widget. Visitor messages are
+  plain text; rich formatting applies to agent replies.
 
 ## Checks
 

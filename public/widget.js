@@ -102,6 +102,25 @@
     .attachment-audio { display: block; width: 230px; max-width: 100%; }
     .attachment-video { display: block; width: 100%; height: auto; border-radius: 8px; }
     .attachment-file { color: inherit; text-decoration: underline; word-break: break-word; }
+    .rich { white-space: normal; }
+    .rich > :first-child { margin-top: 0; }
+    .rich > :last-child { margin-bottom: 0; }
+    .rich p, .rich ul, .rich ol, .rich blockquote, .rich pre, .rich h1, .rich h2, .rich h3, .rich h4 { margin: 0 0 6px; }
+    .rich h1 { font-size: 17px; line-height: 1.25; }
+    .rich h2 { font-size: 15px; line-height: 1.3; }
+    .rich h3, .rich h4 { font-size: 14px; line-height: 1.35; }
+    .rich ul, .rich ol { padding-left: 18px; }
+    .rich li { margin: 2px 0; }
+    .rich blockquote { margin-left: 0; padding-left: 10px; border-left: 3px solid #9ca3af; color: #4b5563; }
+    .rich pre { background: #111827; color: #f9fafb; padding: 8px 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; }
+    .rich code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .rich :not(pre) > code { background: rgba(0, 0, 0, 0.08); padding: 1px 4px; border-radius: 4px; }
+    .rich a { color: #1d4ed8; text-decoration: underline; word-break: break-word; }
+    .rich strong { font-weight: 700; }
+    .rich em { font-style: italic; }
+    .rich s, .rich del, .rich strike { text-decoration: line-through; }
+    .rich u { text-decoration: underline; }
+    .rich hr { border: 0; border-top: 1px solid #d1d5db; margin: 8px 0; }
     .composer {
       display: flex; gap: 8px; padding: 10px;
       border-top: 1px solid #e5e7eb; background: #fff;
@@ -306,6 +325,55 @@
     log.scrollTop = log.scrollHeight
   }
 
+  const ALLOWED_TAGS = new Set([ "P", "BR", "DIV", "H1", "H2", "H3", "H4", "H5", "H6", "STRONG", "B", "EM", "I", "S", "DEL", "STRIKE", "U", "UL", "OL", "LI", "BLOCKQUOTE", "PRE", "CODE", "A", "HR" ])
+  const DROP_TAGS = new Set([ "SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "SVG", "MATH", "TEMPLATE", "NOSCRIPT", "IMG", "VIDEO", "AUDIO", "FORM", "INPUT", "BUTTON", "TEXTAREA", "SELECT", "LINK", "META" ])
+
+  function safeHref(value) {
+    const raw = String(value || "").trim()
+    if (!raw) return ""
+    try {
+      const url = new URL(raw, location.origin)
+      return [ "http:", "https:", "mailto:" ].includes(url.protocol) ? url.href : ""
+    } catch {
+      return ""
+    }
+  }
+
+  function copyCleanNodes(sourceNode, targetNode) {
+    for (const node of [ ...sourceNode.childNodes ]) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        targetNode.appendChild(document.createTextNode(node.textContent))
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        const tagName = node.tagName.toUpperCase()
+        if (!DROP_TAGS.has(tagName)) {
+          if (ALLOWED_TAGS.has(tagName)) {
+            const cleanElement = document.createElement(tagName.toLowerCase())
+            if (tagName === "A") {
+              const href = safeHref(node.getAttribute("href"))
+              if (href) {
+                cleanElement.setAttribute("href", href)
+                cleanElement.setAttribute("target", "_blank")
+                cleanElement.setAttribute("rel", "noopener noreferrer")
+              }
+            }
+            copyCleanNodes(node, cleanElement)
+            targetNode.appendChild(cleanElement)
+          } else {
+            copyCleanNodes(node, targetNode)
+          }
+        }
+      }
+    }
+  }
+
+  function sanitizeRichHtml(html) {
+    const parsed = new DOMParser().parseFromString(String(html || ""), "text/html")
+    const container = document.createElement("div")
+    container.className = "rich"
+    copyCleanNodes(parsed.body, container)
+    return container
+  }
+
   function renderAttachment(attachment) {
     if (!attachment || !attachment.url) return null
     if (attachment.kind === "image") {
@@ -386,7 +454,9 @@
     const author = isAgent ? (message.author || "") : (visitorName || message.author || "You")
     meta.textContent = `${author} · ${time}`
     bubble.appendChild(meta)
-    if (message.body) {
+    if (isAgent && message.html) {
+      bubble.appendChild(sanitizeRichHtml(message.html))
+    } else if (message.body) {
       const body = document.createElement("div")
       body.textContent = message.body
       bubble.appendChild(body)
