@@ -9,6 +9,7 @@ services:
       - "127.0.0.1:4322:4322"
     volumes:
       - widget-data:/app/data
+      - ./config.yml:/app/config.yml:ro
 
 volumes:
   widget-data:

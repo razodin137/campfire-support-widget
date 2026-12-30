@@ -3,9 +3,11 @@
 An embeddable customer-support chat box for any website, backed by a self-hosted
 [Campfire](https://github.com/basecamp/once-campfire) instance. Visitors get a
 small messenger-style launcher in the corner of your site; each visitor gets
-their own Campfire bot and direct room, named with a random chat ID, so your
-team can tell twenty visitors apart and ban problem addresses from the bridge
-while keeping visitor names and IPs out of the community.
+their own Campfire bot and room, named with a random chat ID — a direct room
+(Ping) with one agent by default, or a closed room shared with your support
+team in `SUPPORT_MODE=rooms` — so you can tell twenty visitors apart and ban
+problem addresses from the bridge while keeping visitor names and IPs out of
+the community.
 
 No npm dependencies. Runs on Node 22+ or as a small Docker container, and
 embeds on plain HTML, Ghost CMS, or WordPress with one `<script>` tag.
@@ -15,7 +17,7 @@ embeds on plain HTML, Ghost CMS, or WordPress with one `<script>` tag.
 ```mermaid
 flowchart LR
   W[Widget on your site<br/>widget.js] -->|token, POST /api/messages| B[Bridge<br/>server.js]
-  B -->|creates bot + direct room| C[Campfire<br/>chat-xxxxxxxx bot ↔ agent]
+  B -->|creates bot + room| C[Campfire<br/>chat-xxxxxxxx bot ↔ agent or team]
   B -->|bot API post| C
   C -->|agent reply| H[Bot webhook<br/>POST /webhook]
   H --> B
@@ -26,49 +28,51 @@ flowchart LR
 - **One conversation per visitor.** On a visitor's first message the bridge
   signs in to Campfire as your administrator account, creates a bot named with
   a random single-token chat ID (`chat-<first 8 token chars>`), and opens a
-  direct room between that bot and the agent. The message is posted through
-  the bot API, so it appears as that visitor's own DM. Twenty visitors means
-  twenty distinct DMs, each labelled `chat-xxxxxxxx`; no visitor name or IP is
-  ever used as a Campfire-facing bot name.
+  room between that bot and support: a direct room (Ping) with the signed-in
+  administrator by default, or a closed room with every `SUPPORT_MEMBERS` user
+  when `SUPPORT_MODE=rooms`. The message is posted through the bot API, so it
+  appears as that visitor's own message. Twenty visitors means twenty distinct
+  conversations, each labelled `chat-xxxxxxxx`; no visitor name or IP is ever
+  used as a Campfire-facing bot name.
 - **Agent-only context card.** Immediately after creating the room, the bot
   posts a first rich-text message before the visitor's own, visible only in
   that DM: a heading `New chat from <name>` and a bulleted list with Chat ID,
-  IP, Language, Timezone, Browser, Landing page, and Referrer. The bridge does
+  Email, IP, Language, Timezone, Browser, Landing page, and Referrer. The bridge does
   not add this message to the visitor's history, and the widget hides
   bot-authored messages, so the customer never sees it. The card is posted as
   HTML through the bot API (Campfire stores and renders it as rich text) with
-  all values escaped and URLs restricted to http/https.
-  @@
-  card. Once set from the widget it is locked. The widget header shows the
-  visitor's chat ID (`Chat ID: chat-xxxxxxxx`) so they can keep it for their
-  records or quote it when picking a conversation back up. The widget sends
-  the browser timezone (`Intl.DateTimeFormat`), language (`navigator.language`),
-  current page URL, and `document.referrer` with the name; `Accept-Language`
-  and `User-Agent` headers are captured server-side (`User-Agent` is described
-  coarsely as browser + OS, with the raw string kept for the admin listing).
-  The bridge records the IP the request came from (and keeps a list of IPs the
-  visitor has used), so a returning visitor keeps the same conversation and a
-  banned IP is still refused even if the visitor clears storage.
+  all values escaped and URLs restricted to http/https. In `rooms` mode every
+  member of the closed room sees the card.
 - **Visitor identity.** The browser keeps a random visitor token in
   `localStorage` (`support-chat-token`) and sends it as `X-Visitor-Token`.
-  Before a new chat starts, the widget fades in a one-time prompt: "Just one
-  quick question first, could I get your name please so I know who I'm
-  addressing?". The name is required for a new conversation, self-reported,
-  saved server-side (`POST /api/name`), and shown to the agent in the context
-  card. Once set from the widget it is locked. The widget header shows the
-  visitor's chat ID (`Chat ID: chat-xxxxxxxx`) and, when `SUPPORT_EMAIL` is
+  Before a new chat starts, the widget fades in a one-time prompt asking for
+  the visitor's name and an optional email ("what should I call you? Add an
+  email if you'd like us to follow up outside the chat."). The name is
+  required for a new conversation; both are self-reported, saved server-side
+  (`POST /api/name`), and shown to the agent in the context card (the email
+  as a `mailto:` link). `POST /api/name` accepts the optional `email`, rejects
+  a malformed one with `422`, and both fields are locked once set. The widget
+  header shows the visitor's chat ID (`Chat ID: chat-xxxxxxxx`) with a Copy
+  button, and, when `support_email` in `config.yml` (or `SUPPORT_EMAIL`) is
   configured, a support email link next to "Support" so they can keep the ID
-  or contact support outside the chat. The widget sends
+  or contact support outside the chat.
+  The widget sends
   the browser timezone (`Intl.DateTimeFormat`) and language (`navigator.language`)
   with the name; `Accept-Language` is used as a fallback. The bridge records
   the IP the request came from (and keeps a list of IPs the visitor has used),
   so a returning visitor keeps the same conversation and a banned IP is still
   refused even if the visitor clears storage.
-- **Agent replies.** When the agent replies in the visitor's direct room,
-  Campfire POSTs the message to that bot's webhook (the bridge). The bridge
-  routes it to that visitor's open widgets over SSE. In direct rooms every
-  agent message fires the webhook; in open or group rooms a bot is notified
-  only when `@mentioned`, which is why the bridge opens a direct room.
+- **Agent replies.** In `direct` mode every agent message in the visitor's
+  direct room fires that bot's webhook (the bridge), which routes it to the
+  visitor's open widgets over SSE. In `rooms` (or any open/closed) mode
+  Campfire notifies a bot only when it is `@mentioned`, so the bridge instead
+  reads new agent messages through the bot API
+  (`GET /rooms/:room_id/:bot_key/messages.json?after=<last id>`) every
+  `POLL_INTERVAL_MS` for visitors with an open widget, and once more on
+  `GET /api/messages` to catch up when a widget reopens. Messages posted with
+  an `@chat-xxxxxxxx` mention still arrive by webhook and are deduplicated by
+  Campfire message id. Polled replies keep the agent's own Campfire name,
+  avatar, rich HTML, and attachments.
 - **Agent attachments.** Campfire webhooks carry only the message body, not
   its attachment. For each agent message the bridge reads the room's latest
   message HTML from the bot API (`GET .../messages.html`) and extracts the
@@ -103,9 +107,14 @@ flowchart LR
 ## Requirements
 
 - Node 22+ (or Docker)
-- A running Campfire instance with an **administrator** account. That account
-  is the support agent: visitor DMs appear in its sidebar. The bridge uses it
-  to create bots and direct rooms.
+- A running Campfire instance with an **administrator** account. In `direct`
+  mode that account is the support agent: visitor DMs appear in its sidebar.
+  In `rooms` mode it creates the shared rooms and is the fallback support
+  member; list your team in `SUPPORT_MEMBERS` (Campfire display names or
+  numeric user ids). The bridge uses this administrator session — the same
+  `CAMPFIRE_ADMIN_EMAIL`/`PASSWORD` or `CAMPFIRE_ADMIN_COOKIE` it already uses
+  for Pings — to submit Campfire's own admin forms (`/account/bots`,
+  `/rooms/directs`, `/rooms/closeds`). A bot key alone cannot create rooms.
 - At least one **open room** in Campfire (the default `All Talk` room). New
   bots join open rooms automatically, and Campfire's Bots page shows a bot's
   key in the curl snippet for its open rooms. The bridge reads each new bot's
@@ -118,6 +127,7 @@ flowchart LR
 
 ```
 server.js                     bridge: widget API, SSE, Campfire provisioning, webhook, bans
+config.yml                    operator-editable widget copy + support email
 public/widget.js              embeddable widget (shadow DOM, styles isolated)
 public/index.html, index.css  demo storefront that loads the widget
 campfire/refresh_direct_rooms_on_user_rename.rb
@@ -182,10 +192,11 @@ npm start
 
 The bridge listens on `127.0.0.1:4321` (widget, API, SSE, webhook, admin) and
 `127.0.0.1:4322` (demo storefront). Open the demo at `http://localhost:4322/`,
-enter your name, send a message, and check Campfire: a direct message from
-`chat-xxxxxxxx` appears with an agent-only context card (heading + list of
-Chat ID, IP, Language, Timezone, Browser, Landing page, Referrer) followed by
-your message. Reply in that room and the answer shows up in the widget live.
+enter your name (and optionally an email), send a message, and check Campfire:
+a direct message from `chat-xxxxxxxx` appears with an agent-only context card
+(heading + list of Chat ID, Email, IP, Language, Timezone, Browser, Landing
+page, Referrer) followed by your message. Reply in that room and the answer
+shows up in the widget live.
 Health check: `GET http://localhost:4321/up`.
 
 ## 3. Embed the widget on your site
@@ -196,6 +207,61 @@ Add one script tag to the site; the widget derives the bridge URL from its own
 ```html
 <script src="https://chat.example.com/widget.js" defer></script>
 ```
+
+### Customize the widget
+
+Edit `config.yml` at the bridge root — no code changes, no rebuild. The
+included `docker-compose.yml` mounts it read-only into the container, so
+`$EDITOR config.yml` and `docker compose restart widget` applies it. The file
+is flat `key: value` YAML with `#` comments:
+
+```yaml
+title: Bramble Help
+subtitle: We reply during shop hours
+launcher: Need help?
+greeting: Ask us anything and we'll reply here.
+support_email: support@example.com
+```
+
+| Key             | Default                                             | Purpose                                                                                               |
+| --------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `title`         | `Support`                                           | Header title                                                                                          |
+| `subtitle`      | `We usually reply in a few minutes`                 | Header subtitle before a visitor introduces themselves                                                |
+| `launcher`      | `Chat with us`                                      | Launcher button label                                                                                 |
+| `greeting`      | `Send us a message and we'll get back to you here.` | Empty-chat hint                                                                                       |
+| `support_email` | unset                                               | Support email shown as a `mailto:` link in the header; blank hides it (falls back to `SUPPORT_EMAIL`) |
+
+Values are bounded (title 60, subtitle 120, launcher 40, greeting 200
+characters); `support_email` must look like an email address or it is ignored.
+Blank values fall back to the defaults above, or to `SUPPORT_EMAIL` for the
+email. Unknown keys are ignored and malformed lines are logged and skipped.
+Set `CONFIG_FILE=/path/to/file.yml` to read a different file.
+
+### Per-embed overrides
+
+For one-off embeds (a landing page or campaign with different copy), the
+script tag's `data-*` attributes override `config.yml` for that embed:
+
+```html
+<script
+  src="https://chat.example.com/widget.js"
+  data-title="Bramble Help"
+  data-subtitle="We reply during shop hours"
+  data-launcher="Need help?"
+  data-greeting="Ask us anything and we'll reply here."
+  defer
+></script>
+```
+
+| Attribute       | Default                                             | Purpose                                                |
+| --------------- | --------------------------------------------------- | ------------------------------------------------------ |
+| `data-title`    | `Support`                                           | Header title                                           |
+| `data-subtitle` | `We usually reply in a few minutes`                 | Header subtitle before a visitor introduces themselves |
+| `data-launcher` | `Chat with us`                                      | Launcher button label                                  |
+| `data-greeting` | `Send us a message and we'll get back to you here.` | Empty-chat hint                                        |
+
+Precedence is `data-*` attribute → `config.yml` → built-in default. The support
+email is bridge-wide (`config.yml` or `SUPPORT_EMAIL`), not per-embed.
 
 Put the bridge's public origin in `SITE_ORIGINS` for the site's browser origin,
 for example:
@@ -255,14 +321,14 @@ Add the WordPress site's origin (for example `https://www.example.com`) to
 Each visitor's bot is named with a random single-token chat ID
 (`chat-<first 8 token chars>`), and its direct room is labelled with that ID in
 the agent's sidebar; the ID is also shown in the widget header as
-`Chat ID: chat-xxxxxxxx`. The visitor's chosen name, IP, language, timezone,
-browser, landing page, and referrer are stored server-side and shown only in
-the first (agent-only) message of that DM and in `/admin/visitors` — never in
-the bot name or a shared room. The
-name comes from the widget's one-time pre-chat prompt before a new conversation
-starts (trimmed, control characters stripped, capped at 40 characters); it is
-self-reported, not verified. `POST /api/name` sets it once and answers `409`
-afterwards. Visitors created before this scheme keep their old labels; setting
+`Chat ID: chat-xxxxxxxx`. The visitor's chosen name, optional email, IP,
+language, timezone, browser, landing page, and referrer are stored server-side
+and shown only in the first (agent-only) message of that room and in
+`/admin/visitors` — never in the bot name or a shared room. The name and email
+come from the widget's one-time pre-chat prompt before a new conversation
+starts (name trimmed, control characters stripped, capped at 40 characters;
+email trimmed, capped at 120 characters and validated); both are self-reported,
+not verified. `POST /api/name` sets them once and answers `409` afterwards. Visitors created before this scheme keep their old labels; setting
 a name once through the API renames them to `chat-<token8>` while preserving
 the webhook. The IP comes from the socket address by default. Behind a reverse
 proxy (Once's proxy, nginx, Caddy, a load balancer), set `TRUST_PROXY` to the
@@ -293,7 +359,7 @@ The admin API is available when `ADMIN_TOKEN` is set and uses
 `Authorization: Bearer <ADMIN_TOKEN>`:
 
 ```sh
-# List known visitors (token, chatId, name, ip, ips, language, timezone, browser, userAgent, page, referrer, bot, room, messages, banned)
+# List known visitors (token, chatId, name, email, ip, ips, language, timezone, browser, userAgent, page, referrer, bot, room, roomType, messages, banned)
 curl -H "Authorization: Bearer $ADMIN_TOKEN" https://chat.example.com/admin/visitors
 
 # Ban an IP
@@ -347,26 +413,55 @@ identifier:
   the chat and not an advertising/tracking cookie; don't add fingerprinting or
   analytics IDs to the widget without updating the notice.
 
+## Support modes: `direct` and `rooms`
+
+`SUPPORT_MODE` picks who sees a visitor's conversation. It is a deployment
+setting; the widget is identical in both modes.
+
+- **`direct` (default)** — solo operators. Each visitor's bot opens a direct
+  room (Ping) with the Campfire administrator the bridge signs in as. Replies
+  arrive by bot webhook, so no polling is needed. One human can answer.
+- **`rooms`** — support teams. Each visitor's bot opens a closed room named
+  `chat-xxxxxxxx` containing the bot plus every user in `SUPPORT_MEMBERS`
+  (comma-separated Campfire display names or numeric user ids; empty falls
+  back to the signed-in administrator). Any member sees the conversation and
+  answers as themselves; if one agent is busy, another can pick it up. Because
+  Campfire only sends webhooks for `@mentions` outside direct rooms, the
+  bridge polls the bot API for new agent messages every `POLL_INTERVAL_MS`
+  while a visitor's widget is open (see Agent replies above). Campfire's
+  admin pages do not expose email addresses, which is why members are named
+  by display name or numeric user id.
+
+Both modes provision through the Campfire administrator session (email +
+password or cookie), never through the bot key alone. Switching modes does not
+retrofit existing conversations: visitors keep the direct or closed room they
+were created with. Adding or removing `SUPPORT_MEMBERS` affects rooms created
+after the change; update existing rooms in Campfire if needed.
+
 ## Configuration
 
-| Variable                  | Default                                       | Purpose                                                                                    |
-| ------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `CAMPFIRE_URL`            | `http://camp.localhost`                       | Campfire base URL. `*.localhost` goes through `once-proxy`; other URLs are dialed directly |
-| `CAMPFIRE_ADMIN_EMAIL`    | —                                             | Administrator account the bridge signs in as (the support agent)                           |
-| `CAMPFIRE_ADMIN_PASSWORD` | —                                             | Password for that account                                                                  |
-| `CAMPFIRE_ADMIN_COOKIE`   | —                                             | Alternative to email + password: raw `session_token`/`_campfire_session` cookie string     |
-| `PUBLIC_URL`              | `http://localhost:<API_PORT>`                 | Base URL Campfire uses to reach `/webhook`; also used in bot webhook URLs                  |
-| `WEBHOOK_TOKEN`           | unset                                         | When set, `POST /webhook` requires `?token=<same value>`                                   |
-| `ADMIN_TOKEN`             | unset                                         | Bearer token for `/admin/bans` and `/admin/visitors`; unset disables the admin API         |
-| `SUPPORT_EMAIL`           | unset                                         | Optional support email shown as a `mailto:` link in the widget header (hidden when empty)  |
-| `TRUST_PROXY`             | `0`                                           | Number of trusted reverse proxies; `1` reads the client IP from `X-Forwarded-For`          |
-| `API_PORT`                | `4321`                                        | Bridge port: widget, API, SSE, webhook, admin                                              |
-| `SITE_PORT`               | `4322`                                        | Demo storefront port (ignore in production)                                                |
-| `SITE_ORIGINS`            | `http://localhost:4322,http://127.0.0.1:4322` | Comma-separated browser origins allowed to call `/api/*` and open `/api/events`            |
-| `ONCE_PROXY_HOST`         | `once-proxy`                                  | Local Once proxy host, used only for `*.localhost` Campfire URLs                           |
-| `ONCE_PROXY_PORT`         | `80`                                          | Local Once proxy port                                                                      |
-| `PUBLIC_DIR`              | `./public`                                    | Where `widget.js` and the demo site live                                                   |
-| `DATA_DIR`                | `./data`                                      | Where the bridge persists `state.json` (visitors, conversations, bans)                     |
+| Variable                  | Default                                       | Purpose                                                                                                                                  |
+| ------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `CAMPFIRE_URL`            | `http://camp.localhost`                       | Campfire base URL. `*.localhost` goes through `once-proxy`; other URLs are dialed directly                                               |
+| `CAMPFIRE_ADMIN_EMAIL`    | —                                             | Administrator account the bridge signs in as (the support agent)                                                                         |
+| `CAMPFIRE_ADMIN_PASSWORD` | —                                             | Password for that account                                                                                                                |
+| `CAMPFIRE_ADMIN_COOKIE`   | —                                             | Alternative to email + password: raw `session_token`/`_campfire_session` cookie string                                                   |
+| `PUBLIC_URL`              | `http://localhost:<API_PORT>`                 | Base URL Campfire uses to reach `/webhook`; also used in bot webhook URLs                                                                |
+| `WEBHOOK_TOKEN`           | unset                                         | When set, `POST /webhook` requires `?token=<same value>`                                                                                 |
+| `ADMIN_TOKEN`             | unset                                         | Bearer token for `/admin/bans` and `/admin/visitors`; unset disables the admin API                                                       |
+| `SUPPORT_EMAIL`           | unset                                         | Fallback support email (`mailto:` link in the widget header) when `config.yml` leaves `support_email` blank                              |
+| `CONFIG_FILE`             | `./config.yml`                                | Operator-editable YAML file for widget copy and support email                                                                            |
+| `SUPPORT_MODE`            | `direct`                                      | `direct` = per-visitor Ping with the admin; `rooms` = per-visitor closed room shared with `SUPPORT_MEMBERS`                              |
+| `SUPPORT_MEMBERS`         | unset                                         | Only in `rooms` mode: comma-separated Campfire display names or numeric user ids added to each shared room; empty = signed-in admin only |
+| `POLL_INTERVAL_MS`        | `3000`                                        | Only in `rooms` mode: how often rooms with an open widget are polled for agent replies                                                   |
+| `TRUST_PROXY`             | `0`                                           | Number of trusted reverse proxies; `1` reads the client IP from `X-Forwarded-For`                                                        |
+| `API_PORT`                | `4321`                                        | Bridge port: widget, API, SSE, webhook, admin                                                                                            |
+| `SITE_PORT`               | `4322`                                        | Demo storefront port (ignore in production)                                                                                              |
+| `SITE_ORIGINS`            | `http://localhost:4322,http://127.0.0.1:4322` | Comma-separated browser origins allowed to call `/api/*` and open `/api/events`                                                          |
+| `ONCE_PROXY_HOST`         | `once-proxy`                                  | Local Once proxy host, used only for `*.localhost` Campfire URLs                                                                         |
+| `ONCE_PROXY_PORT`         | `80`                                          | Local Once proxy port                                                                                                                    |
+| `PUBLIC_DIR`              | `./public`                                    | Where `widget.js` and the demo site live                                                                                                 |
+| `DATA_DIR`                | `./data`                                      | Where the bridge persists `state.json` (visitors, conversations, bans)                                                                   |
 
 ## Deployment notes
 
@@ -400,14 +495,21 @@ identifier:
 
 ## Limitations and next steps
 
-- **One agent account.** Visitor DMs open between each visitor bot and the
-  administrator account the bridge signs in as. Multiple human agents answering
-  one inbox would need a routing/assignment design (for example a shared
-  support account or per-agent rooms).
-- **Bots and rooms accumulate.** Each new visitor creates a bot and a direct
-  room; bots are named `chat-<token8>` so they are safe to display. Deactivate
-  old bots in Campfire's **Account → Bots** (their direct rooms stay in the
-  sidebar) or clean up periodically; there is no automatic retention policy
+- **Direct mode is single-agent.** Visitor DMs open between each visitor bot
+  and the administrator account the bridge signs in as. For a team, set
+  `SUPPORT_MODE=rooms`: each visitor gets a closed room shared with
+  `SUPPORT_MEMBERS`, and agent replies are collected by polling the bot API.
+- **Rooms mode depends on Campfire's admin pages.** Provisioning and member
+  lookup parse and submit Campfire's HTML admin forms (`/account/edit`,
+  `/rooms/closeds`); a Campfire UI change can break them. Support members are
+  configured by display name or numeric user id because email addresses are
+  not shown in those pages. Existing rooms are not updated when
+  `SUPPORT_MEMBERS` changes.
+- **Bots and rooms accumulate.** Each new visitor creates a bot and a room
+  (direct, or closed in `rooms` mode); bots are named `chat-<token8>` so they
+  are safe to display. Deactivate old bots in Campfire's **Account → Bots**
+  (their rooms stay in the sidebar) or clean up periodically; there is no
+  automatic retention policy
   yet. Bots still join Campfire's open rooms (`grant_membership_to_open_rooms`)
   and appear in account-wide Ping/mention autocomplete, so keep the support
   instance separate from community spaces (or patch Campfire as discussed) to
@@ -421,12 +523,13 @@ identifier:
   finished conversations. A browser that still had the old
   `campfire-visitor-token` storage key starts a fresh conversation under the
   renamed `support-chat-token` key.
-- **Visitor identity is a browser token + IP + self-reported name.** The name is
-  whatever the visitor typed once at the start of the chat, so treat it as a
-  label, not proof; the chat ID in the widget header is the stable reference
-  for that conversation, while clearing `localStorage` starts a new one (same
-  IP, new bot/room) unless the IP is banned. Verified identities (Ghost
-  members, WordPress users) would need a signed token checked by the bridge.
+- **Visitor identity is a browser token + IP + self-reported name/email.** The
+  name and optional email are whatever the visitor typed once at the start of
+  the chat, so treat them as a label, not proof; the chat ID in the widget
+  header is the stable reference for that conversation, while clearing
+  `localStorage` starts a new one (same IP, new bot/room) unless the IP is
+  banned. Verified identities (Ghost members, WordPress users) would need a
+  signed token checked by the bridge.
 - **Persistence is one JSON file**, capped at the last 200 messages per
   visitor. Use SQLite/Postgres for serious volume.
 - **Visitor uploads, typing indicators, and presence** are not implemented;

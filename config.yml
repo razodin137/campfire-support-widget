@@ -1,0 +1,15 @@
+# Customer-facing widget settings. Edit, save, and restart the bridge.
+# Every value is optional: leave one blank to fall back to the built-in
+# default (or the SUPPORT_EMAIL environment variable for support_email).
+# Inline comments after a value are allowed.
+#
+# Per-embed HTML attributes (data-title, data-subtitle, data-launcher,
+# data-greeting) override these values for that embed.
+
+title: Support
+subtitle: We usually reply in a few minutes
+launcher: Chat with us
+greeting: Send us a message and we'll get back to you here.
+
+# Shown as a mailto: link in the widget header; blank hides it.
+support_email: ""

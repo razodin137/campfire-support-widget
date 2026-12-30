@@ -30,7 +30,12 @@ const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${+process.env.A
 const WEBHOOK_TOKEN = process.env.WEBHOOK_TOKEN || ""
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ""
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-const SUPPORT_EMAIL = normalizeEmail(process.env.SUPPORT_EMAIL)
+const SUPPORT_MODE = (process.env.SUPPORT_MODE || "direct").trim().toLowerCase()
+const SUPPORT_MEMBERS = (process.env.SUPPORT_MEMBERS || "")
+  .split(",")
+  .map((entry) => entry.trim())
+  .filter(Boolean)
+const POLL_INTERVAL_MS = Math.max(1000, parseInt(process.env.POLL_INTERVAL_MS || "3000", 10) || 3000)
 const TRUST_PROXY = Math.max(0, parseInt(process.env.TRUST_PROXY || "0", 10) || 0)
 const PROXY_HOST = process.env.ONCE_PROXY_HOST || "once-proxy"
 const PROXY_PORT = +process.env.ONCE_PROXY_PORT || 80
@@ -38,6 +43,7 @@ const API_PORT = +process.env.API_PORT || 4321
 const SITE_PORT = +process.env.SITE_PORT || 4322
 const PUBLIC_DIR = process.env.PUBLIC_DIR || path.join(__dirname, "public")
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data")
+const CONFIG_FILE = process.env.CONFIG_FILE || path.join(__dirname, "config.yml")
 const STATE_FILE = path.join(DATA_DIR, "state.json")
 const MAX_BODY = 2000
 const HISTORY_LIMIT = 200
@@ -47,7 +53,7 @@ const SITE_ORIGINS = (process.env.SITE_ORIGINS || `http://localhost:${SITE_PORT}
   .filter(Boolean)
 
 const SESSION_PATH_RE = /\/session/
-const BOT_LIST_ITEM_RE = /<li\b/
+const LIST_ITEM_RE = /<li\b/
 const BOT_EDIT_RE = /\/account\/bots\/(\d+)\/edit/
 const BOT_BEARER_RE = /Bearer ([A-Za-z0-9-]+)/
 const ROOM_BOT_KEY_RE = /\/rooms\/\d+\/([A-Za-z0-9-]+)\/messages/
@@ -80,10 +86,39 @@ const TIMEZONE_RE = /^[A-Za-z0-9_+\-/]{1,64}$/
 const LANGUAGE_RE = /^[A-Za-z0-9-]{1,32}$/
 const MAX_NAME_LENGTH = 40
 const BOT_EDIT_PAGE_RE = /\/account\/bots\/\d+\/edit/
+const MESSAGE_LOCATION_RE = /\/messages\/(\d+)/
+const LINK_NEXT_RE = /<([^>]+)>;\s*rel="next"/
+const USER_ACCOUNT_RE = /\/account\/users\/(\d+)/
+const USER_NAME_RE = /<strong>([^<]+)<\/strong>/
+const USER_LIST_MARKER = 'id="account_users"'
+const TURBO_FRAME_END = "</turbo-frame>"
+const CURRENT_USER_LINK = "/users/me/profile"
+const MAX_SYNC_PAGES = 10
+const LINE_BREAK_RE = /\r?\n/
+const YAML_KEY_RE = /^[A-Za-z0-9_-]+$/
+
+const FILE_CONFIG = loadConfigFile(CONFIG_FILE)
+const SUPPORT_EMAIL = normalizeEmail(FILE_CONFIG.support_email) || normalizeEmail(process.env.SUPPORT_EMAIL)
+const WIDGET_DEFAULTS = {
+  title: "Support",
+  subtitle: "We usually reply in a few minutes",
+  launcher: "Chat with us",
+  greeting: "Send us a message and we'll get back to you here."
+}
+const WIDGET_COPY = {
+  title: cleanConfigText(FILE_CONFIG.title, 60) || WIDGET_DEFAULTS.title,
+  subtitle: cleanConfigText(FILE_CONFIG.subtitle, 120) || WIDGET_DEFAULTS.subtitle,
+  launcher: cleanConfigText(FILE_CONFIG.launcher, 40) || WIDGET_DEFAULTS.launcher,
+  greeting: cleanConfigText(FILE_CONFIG.greeting, 200) || WIDGET_DEFAULTS.greeting
+}
 
 const hasAdminLogin = Boolean(CAMPFIRE_ADMIN_EMAIL && CAMPFIRE_ADMIN_PASSWORD)
 if (!CAMPFIRE_ADMIN_COOKIE && !hasAdminLogin) {
   console.error("campfire-support-widget: set CAMPFIRE_ADMIN_EMAIL and CAMPFIRE_ADMIN_PASSWORD (or CAMPFIRE_ADMIN_COOKIE)")
+  process.exit(1)
+}
+if (SUPPORT_MODE !== "direct" && SUPPORT_MODE !== "rooms") {
+  console.error("campfire-support-widget: SUPPORT_MODE must be direct or rooms")
   process.exit(1)
 }
 
@@ -110,8 +145,11 @@ function saveState() {
 
 const clientsByVisitor = new Map()
 const provisioning = new Map()
+const syncing = new Map()
+const pollErrors = new Map()
 const avatarCache = new Map()
 const attachmentCache = new Map()
+let polling = false
 
 function sendToVisitor(token, event, data) {
   const clients = clientsByVisitor.get(token)
@@ -258,9 +296,23 @@ async function adminCookie() {
   return adminSession.cookie
 }
 
-async function adminGet(pathname) {
+async function adminGet(pathname, retry = true) {
   const cookie = await adminCookie()
-  return campfireRequest(`${CAMPFIRE_URL}${pathname}`, { headers: { cookie } })
+  const res = await campfireRequest(`${CAMPFIRE_URL}${pathname}`, { headers: { cookie } })
+  const sentBackToLogin = res.status === 302 && SESSION_PATH_RE.test(res.location)
+  if (retry && (res.status === 401 || res.status === 403 || sentBackToLogin)) {
+    resetAdminSession()
+    return adminGet(pathname, false)
+  }
+  return res
+}
+
+function encodeForm(form) {
+  const params = new URLSearchParams()
+  for (const [ key, value ] of Object.entries(form)) {
+    for (const entry of Array.isArray(value) ? value : [ value ]) params.append(key, String(entry))
+  }
+  return params.toString()
 }
 
 async function adminForm(pathname, form, method, retry = true) {
@@ -273,7 +325,7 @@ async function adminForm(pathname, form, method, retry = true) {
       "sec-fetch-site": "same-origin",
       "content-type": "application/x-www-form-urlencoded"
     },
-    body: new URLSearchParams(form).toString()
+    body: encodeForm(form)
   })
   const sentBackToLogin = res.status === 302 && SESSION_PATH_RE.test(res.location)
   if (retry && (res.status === 401 || res.status === 403 || sentBackToLogin)) {
@@ -302,7 +354,7 @@ async function findBot(name) {
   const res = await adminGet("/account/bots")
   if (res.status !== 200) throw new Error(`campfire bots page failed (${res.status})`)
   const html = res.body.toString("utf8")
-  const block = html.split(BOT_LIST_ITEM_RE).slice(1).find((part) => part.includes(`<strong>${escapeHtml(name)}</strong>`))
+  const block = html.split(LIST_ITEM_RE).slice(1).find((part) => part.includes(`<strong>${escapeHtml(name)}</strong>`))
   if (!block) return null
   const idMatch = block.match(BOT_EDIT_RE)
   const keyMatch = block.match(BOT_BEARER_RE) || block.match(ROOM_BOT_KEY_RE)
@@ -310,6 +362,136 @@ async function findBot(name) {
     throw new Error("could not read the bot key from Campfire's Bots page (the bot needs an open room)")
   }
   return { id: Number(idMatch[1]), key: keyMatch[1] }
+}
+
+let supportUsersCache = null
+
+/** Campfire's admin pages list active human users with their ids but never
+ *  their email addresses, so support members are matched by display name or
+ *  numeric id. */
+function parseAccountUsers(html) {
+  const source = String(html || "")
+  const marker = source.indexOf(USER_LIST_MARKER)
+  let section = source
+  if (marker !== -1) {
+    const end = source.indexOf(TURBO_FRAME_END, marker)
+    section = source.slice(marker, end === -1 ? undefined : end)
+  }
+  const users = []
+  for (const block of section.split(LIST_ITEM_RE).slice(1)) {
+    const idMatch = block.match(USER_ACCOUNT_RE)
+    const nameMatch = block.match(USER_NAME_RE)
+    if (idMatch && nameMatch) {
+      const id = Number(idMatch[1])
+      if (!users.some((user) => user.id === id)) {
+        users.push({
+          id,
+          name: decodeHtml(nameMatch[1]).trim(),
+          current: block.includes(CURRENT_USER_LINK)
+        })
+      }
+    }
+  }
+  return users
+}
+
+async function campfireUsers() {
+  if (supportUsersCache && supportUsersCache.expiresAt > Date.now()) return supportUsersCache.users
+  const res = await adminGet("/account/edit")
+  if (res.status !== 200) throw new Error(`campfire account users page failed (${res.status})`)
+  const users = parseAccountUsers(res.body.toString("utf8"))
+  supportUsersCache = { users, expiresAt: Date.now() + 5 * 60 * 1000 }
+  return users
+}
+
+/** Resolve SUPPORT_MEMBERS (Campfire display names or numeric ids) to user
+ *  ids. Empty SUPPORT_MEMBERS falls back to the signed-in administrator. */
+async function resolveSupportMembers() {
+  const users = await campfireUsers()
+  if (!SUPPORT_MEMBERS.length) {
+    const admin = users.find((user) => user.current)
+    if (!admin) throw new Error("could not resolve the signed-in Campfire account for SUPPORT_MEMBERS")
+    return [ admin.id ]
+  }
+  const ids = []
+  for (const entry of SUPPORT_MEMBERS) {
+    let match
+    if (DIGITS_RE.test(entry)) {
+      match = users.find((user) => String(user.id) === entry)
+    } else {
+      const wanted = entry.toLowerCase()
+      const matches = users.filter((user) => user.name.toLowerCase() === wanted)
+      if (matches.length > 1) throw new Error(`support member "${entry}" is ambiguous in Campfire`)
+      const [ firstMatch ] = matches
+      match = firstMatch
+    }
+    if (!match) throw new Error(`support member "${entry}" not found in Campfire`)
+    if (!ids.includes(match.id)) ids.push(match.id)
+  }
+  return ids
+}
+
+// --- operator config (config.yml) ------------------------------------------
+//
+// Flat `key: value` YAML with `#` comments, read once at startup. Kept to
+// simple scalars so the bridge needs no YAML dependency; unknown keys are
+// ignored and malformed lines are logged and skipped.
+
+function parseConfigValue(raw) {
+  let text = String(raw || "").trim()
+  let quote = ""
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]
+    if (quote) {
+      if (char === quote) quote = ""
+    } else if (char === '"' || char === "'") {
+      quote = char
+    } else if (char === "#" && (index === 0 || text[index - 1] === " " || text[index - 1] === "\t")) {
+      text = text.slice(0, index).trim()
+      break
+    }
+  }
+  if (text.length >= 2) {
+    const first = text[0]
+    const last = text.at(-1)
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) return text.slice(1, -1)
+  }
+  return text
+}
+
+function loadConfigFile(file) {
+  let source
+  try {
+    source = fs.readFileSync(file, "utf8")
+  } catch (err) {
+    if (err.code !== "ENOENT") console.warn(`campfire-support-widget: could not read config ${file}: ${err.message}`)
+    return {}
+  }
+  const values = {}
+  const lines = source.split(LINE_BREAK_RE)
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index].trim()
+    if (line && !line.startsWith("#")) {
+      const colon = line.indexOf(":")
+      const key = colon > 0 ? line.slice(0, colon).trim().toLowerCase() : ""
+      if (key && YAML_KEY_RE.test(key)) {
+        values[key] = parseConfigValue(line.slice(colon + 1))
+      } else {
+        console.warn(`campfire-support-widget: ${file}:${index + 1}: expected "key: value", ignoring`)
+      }
+    }
+  }
+  return values
+}
+
+function cleanConfigText(value, max) {
+  const printable = [ ...String(value || "") ]
+    .filter((char) => {
+      const code = char.charCodeAt(0)
+      return code >= 32 && code !== 127
+    })
+    .join("")
+  return printable.replace(SPACE_RUN_RE, " ").trim().slice(0, max)
 }
 
 function cleanName(value) {
@@ -445,6 +627,23 @@ async function renameBot(visitor) {
   saveState()
 }
 
+/** direct mode opens a Ping between the bot and the signed-in administrator;
+ *  rooms mode opens a closed room shared by the bot and every support member. */
+async function createConversationRoom(visitor, bot) {
+  if (SUPPORT_MODE === "rooms") {
+    const memberIds = await resolveSupportMembers()
+    const userIds = [ String(bot.id), ...memberIds.filter((id) => id !== bot.id).map(String) ]
+    const res = await adminPost("/rooms/closeds", { "room[name]": chatIdFor(visitor), "user_ids[]": userIds })
+    const match = (res.location || "").match(ROOM_PATH_RE)
+    if (res.status !== 302 || !match) throw new Error(`campfire room create failed (${res.status})`)
+    return { roomId: Number(match[1]), roomType: "closed" }
+  }
+  const res = await adminPost("/rooms/directs", { "user_ids[]": String(bot.id) })
+  const match = (res.location || "").match(ROOM_PATH_RE)
+  if (res.status !== 302 || !match) throw new Error(`campfire direct room create failed (${res.status})`)
+  return { roomId: Number(match[1]), roomType: "direct" }
+}
+
 async function provisionConversation(visitor) {
   const botName = botNameFor(visitor)
   let bot = await findBot(botName)
@@ -455,16 +654,14 @@ async function provisionConversation(visitor) {
     if (!bot) throw new Error("campfire created the bot but it is not listed on the Bots page")
   }
 
-  const roomRes = await adminPost("/rooms/directs", { "user_ids[]": String(bot.id) })
-  const roomMatch = (roomRes.location || "").match(ROOM_PATH_RE)
-  if (roomRes.status !== 302 || !roomMatch) throw new Error(`campfire direct room create failed (${roomRes.status})`)
-
+  const room = await createConversationRoom(visitor, bot)
   visitor.botId = bot.id
   visitor.botKey = bot.key
   visitor.botName = botName
-  visitor.roomId = Number(roomMatch[1])
+  visitor.roomId = room.roomId
+  visitor.roomType = room.roomType
   saveState()
-  console.log(`campfire-support-widget: visitor ${visitor.token.slice(0, 8)} from ${visitor.ip} → bot ${bot.id}, room ${visitor.roomId}`)
+  console.log(`campfire-support-widget: visitor ${visitor.token.slice(0, 8)} from ${visitor.ip} → bot ${bot.id}, ${room.roomType} room ${visitor.roomId}`)
   await postContextMessage(visitor)
   return visitor
 }
@@ -477,8 +674,10 @@ function displayUrl(url) {
 }
 
 function contextCardHtml(visitor) {
+  const email = visitor.email ? `<a href="mailto:${escapeHtml(visitor.email)}">${escapeHtml(visitor.email)}</a>` : "—"
   const rows = [
     [ "Chat ID", escapeHtml(chatIdFor(visitor)) ],
+    [ "Email", email ],
     [ "IP", escapeHtml(visitor.ip) ],
     [ "Language", escapeHtml(visitor.language || "unknown") ],
     [ "Timezone", escapeHtml(visitor.timezone || "unknown") ],
@@ -508,12 +707,21 @@ function ensureConversation(visitor) {
   return task
 }
 
+function rememberMessageCursor(visitor, messageId) {
+  if (!Number.isFinite(messageId) || messageId <= 0) return
+  if (visitor.lastMessageId && visitor.lastMessageId >= messageId) return
+  visitor.lastMessageId = messageId
+  saveState()
+}
+
 async function postToCampfire(visitor, text, contentType = "text/plain") {
   const res = await campfireRequest(
     `${CAMPFIRE_URL}/rooms/${visitor.roomId}/${visitor.botKey}/messages.json`,
     { method: "POST", headers: { "content-type": contentType }, body: text }
   )
   if (res.status !== 201) throw new Error(`campfire bot post failed (${res.status})`)
+  const location = (res.location || "").match(MESSAGE_LOCATION_RE)
+  if (location) rememberMessageCursor(visitor, Number(location[1]))
 }
 
 // --- visitors ---------------------------------------------------------------
@@ -835,15 +1043,37 @@ async function fetchRoomHtml(visitor) {
   return res.status === 200 ? res.body.toString("utf8") : ""
 }
 
-async function fetchRoomMessagesJson(visitor) {
-  const res = await campfireRequest(
-    `${CAMPFIRE_URL}/rooms/${visitor.roomId}/${visitor.botKey}/messages.json`,
-    { timeout: 4000 }
-  )
-  if (res.status !== 200) return []
+function nextPagePath(linkHeader) {
+  const match = String(linkHeader || "").match(LINK_NEXT_RE)
+  if (!match) return ""
   try {
-    const parsed = JSON.parse(res.body.toString("utf8"))
-    return Array.isArray(parsed) ? parsed : []
+    const url = new URL(decodeHtml(match[1]), `${CAMPFIRE_URL}/`)
+    if (!url.pathname.startsWith("/rooms/") || !url.searchParams.has("after")) return ""
+    return `${url.pathname}${url.search}`
+  } catch {
+    return ""
+  }
+}
+
+async function fetchRoomMessagesPage(visitor, pathname = "") {
+  const target = pathname || `/rooms/${visitor.roomId}/${visitor.botKey}/messages.json`
+  const res = await campfireRequest(`${CAMPFIRE_URL}${target}`, { timeout: 4000 })
+  if (res.status !== 200) throw new Error(`campfire messages fetch failed (${res.status})`)
+  let parsed
+  try {
+    parsed = JSON.parse(res.body.toString("utf8"))
+  } catch {
+    parsed = []
+  }
+  return {
+    messages: Array.isArray(parsed) ? parsed : [],
+    next: nextPagePath(res.headers.link)
+  }
+}
+
+async function fetchRoomMessagesJson(visitor) {
+  try {
+    return (await fetchRoomMessagesPage(visitor)).messages
   } catch {
     return []
   }
@@ -918,6 +1148,128 @@ async function backfillAttachments() {
   }
 }
 
+// --- rooms mode: polling agent replies --------------------------------------
+//
+// Campfire fires a bot's webhook for every agent message in a direct room, but
+// in an open or closed room only when the bot is @mentioned. A shared support
+// room therefore reads new messages through the bot API instead: the same
+// `messages.json` index the bot already uses for backfill, paginated with
+// `?after=<last id>`.
+
+function stripBotMention(visitor, text) {
+  const mention = `@${visitor.botName || chatIdFor(visitor)}`
+  return String(text || "").split(mention).join("").trim()
+}
+
+function messageTime(value) {
+  const parsed = Date.parse(value || "")
+  return Number.isFinite(parsed) ? parsed : Date.now()
+}
+
+function agentMessageFrom(visitor, remote, html) {
+  const creator = remote.creator || {}
+  const body = remote.body || {}
+  const message = {
+    id: `c-${remote.id}`,
+    role: "agent",
+    author: creator.name || "Support",
+    body: stripBotMention(visitor, typeof body.plain_text === "string" ? body.plain_text : ""),
+    at: messageTime(remote.created_at)
+  }
+  if (typeof body.html === "string" && body.html.trim()) message.html = body.html
+
+  const avatarPath = normalizeAvatarPath(creator.avatar_url)
+  if (avatarPath) message.avatar = avatarProxyUrl(avatarPath)
+
+  const block = html ? messageBlock(html, remote.id) : ""
+  if (block) {
+    const avatar = parseAvatar(block)
+    if (avatar) message.avatar = avatar
+    const attachment = parseAttachment(block)
+    if (attachment) {
+      message.attachment = attachment
+      if (!attachment.filename || message.body === attachment.filename) message.body = ""
+    }
+  }
+  return message
+}
+
+async function pullVisitorMessages(visitor) {
+  const basePath = `/rooms/${visitor.roomId}/${visitor.botKey}/messages.json`
+  const cursor = Number.isInteger(visitor.lastMessageId) && visitor.lastMessageId > 0 ? visitor.lastMessageId : 0
+  let page = await fetchRoomMessagesPage(visitor, cursor ? `${basePath}?after=${cursor}` : basePath)
+  const pages = [ page ]
+  if (cursor) {
+    while (page.next && pages.length < MAX_SYNC_PAGES) {
+      page = await fetchRoomMessagesPage(visitor, page.next)
+      pages.push(page)
+    }
+  }
+
+  const known = new Set(visitor.messages.map((message) => message.id))
+  const fresh = []
+  let nextCursor = cursor
+  for (const current of pages) {
+    for (const remote of current.messages) {
+      const id = Number(remote && remote.id)
+      if (Number.isFinite(id) && id > 0) {
+        if (id > nextCursor) nextCursor = id
+        const creatorId = remote.creator && remote.creator.id != null ? String(remote.creator.id) : ""
+        const fromBot = visitor.botId != null && creatorId === String(visitor.botId)
+        const messageId = `c-${id}`
+        if (!fromBot && !known.has(messageId)) {
+          known.add(messageId)
+          fresh.push(remote)
+        }
+      }
+    }
+  }
+
+  if (fresh.length) {
+    const html = await fetchRoomHtml(visitor).catch(() => "")
+    for (const remote of fresh) {
+      const message = agentMessageFrom(visitor, remote, html)
+      if (message.body || message.attachment) appendMessage(visitor, message)
+    }
+  }
+
+  if (nextCursor !== cursor) {
+    visitor.lastMessageId = nextCursor
+    saveState()
+  }
+}
+
+function syncVisitor(visitor) {
+  if (SUPPORT_MODE !== "rooms" || !visitor.roomId || !visitor.botKey) return Promise.resolve()
+  if (syncing.has(visitor.token)) return syncing.get(visitor.token)
+  const task = pullVisitorMessages(visitor).finally(() => syncing.delete(visitor.token))
+  syncing.set(visitor.token, task)
+  return task
+}
+
+async function pollActiveVisitors() {
+  if (SUPPORT_MODE !== "rooms" || polling) return
+  polling = true
+  try {
+    const active = Object.values(state.visitors).filter((visitor) => visitor.roomId && visitor.botKey && clientsByVisitor.has(visitor.token))
+    for (const visitor of active) {
+      try {
+        await syncVisitor(visitor)
+        pollErrors.delete(visitor.token)
+      } catch (err) {
+        if (pollErrors.get(visitor.token) !== err.message) {
+          pollErrors.set(visitor.token, err.message)
+          console.warn(`campfire-support-widget: room sync failed for ${chatIdFor(visitor)}:`, err.message)
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("campfire-support-widget: room poll failed:", err.message)
+  } finally {
+    polling = false
+  }
+}
+
 function adminAuthorized(req, url) {
   if (!ADMIN_TOKEN) return false
   const header = req.headers.authorization || ""
@@ -937,6 +1289,7 @@ async function handleAdmin(req, res, url) {
       token: visitor.token,
       chatId: chatIdFor(visitor),
       name: visitor.name || "",
+      email: visitor.email || "",
       ip: visitor.ip,
       ips: Array.isArray(visitor.ips) ? visitor.ips : [ visitor.ip ],
       language: visitor.language || "",
@@ -948,6 +1301,7 @@ async function handleAdmin(req, res, url) {
       botId: visitor.botId || null,
       botName: visitor.botName || null,
       roomId: visitor.roomId || null,
+      roomType: visitor.roomType || null,
       banned: isVisitorBanned(visitor),
       createdAt: visitor.createdAt,
       lastSeenAt: visitor.lastSeenAt,
@@ -1047,11 +1401,19 @@ const apiServer = http.createServer(async (req, res) => {
         return
       }
       if (applyVisitorMeta(visitor, req, null)) saveState()
+      if (SUPPORT_MODE === "rooms" && visitor.roomId) {
+        try {
+          await syncVisitor(visitor)
+        } catch (err) {
+          console.warn(`campfire-support-widget: room sync failed for ${chatIdFor(visitor)}:`, err.message)
+        }
+      }
       sendJson(res, 200, {
         token: visitor.token,
         chatId: chatIdFor(visitor),
         name: visitor.name || "",
         supportEmail: SUPPORT_EMAIL,
+        widget: WIDGET_COPY,
         messages: visitor.messages
       }, corsHeaders(req))
       return
@@ -1135,7 +1497,14 @@ const apiServer = http.createServer(async (req, res) => {
         sendJson(res, 422, { error: "name required" }, corsHeaders(req))
         return
       }
+      const rawEmail = typeof payload.email === "string" ? payload.email.trim() : ""
+      const email = rawEmail ? normalizeEmail(rawEmail) : ""
+      if (rawEmail && !email) {
+        sendJson(res, 422, { error: "Please enter a valid email address." }, corsHeaders(req))
+        return
+      }
       visitor.name = name
+      if (email) visitor.email = email
       saveState()
       if (visitor.botId && visitor.botKey) {
         try {
@@ -1144,7 +1513,7 @@ const apiServer = http.createServer(async (req, res) => {
           console.warn(`bot rename failed for visitor ${visitor.token.slice(0, 8)}:`, err.message)
         }
       }
-      sendJson(res, 200, { name: visitor.name }, corsHeaders(req))
+      sendJson(res, 200, { name: visitor.name, email: visitor.email || "" }, corsHeaders(req))
       return
     }
 
@@ -1211,6 +1580,8 @@ const apiServer = http.createServer(async (req, res) => {
         const name = cleanName(payload.name)
         if (name) {
           visitor.name = name
+          const email = typeof payload.email === "string" ? normalizeEmail(payload.email) : ""
+          if (email) visitor.email = email
           saveState()
         }
       }
@@ -1339,7 +1710,12 @@ const siteServer = http.createServer((req, res) => {
 
 apiServer.listen(API_PORT, () => {
   console.log(`campfire-support-widget: api + widget on :${API_PORT}`)
+  console.log(`campfire-support-widget: support mode ${SUPPORT_MODE}`)
 })
+
+if (SUPPORT_MODE === "rooms") {
+  setInterval(pollActiveVisitors, POLL_INTERVAL_MS).unref()
+}
 
 siteServer.listen(SITE_PORT, () => {
   console.log(`campfire-support-widget: demo site on :${SITE_PORT}`)

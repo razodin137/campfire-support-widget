@@ -3,6 +3,33 @@
 
   const script = document.currentScript
   const base = script && script.src ? new URL(script.src).origin : location.origin
+  const config = (script && script.dataset) || {}
+
+  const WIDGET_DEFAULTS = {
+    title: "Support",
+    subtitle: "We usually reply in a few minutes",
+    launcher: "Chat with us",
+    greeting: "Send us a message and we'll get back to you here."
+  }
+  const WIDGET_LIMITS = { title: 60, subtitle: 120, launcher: 40, greeting: 200 }
+
+  function configText(value, fallback, max) {
+    const text = String(value || "").trim()
+    return text ? text.slice(0, max) : fallback
+  }
+
+  const attrText = {
+    title: configText(config.title, "", WIDGET_LIMITS.title),
+    subtitle: configText(config.subtitle, "", WIDGET_LIMITS.subtitle),
+    launcher: configText(config.launcher, "", WIDGET_LIMITS.launcher),
+    greeting: configText(config.greeting, "", WIDGET_LIMITS.greeting)
+  }
+  const uiText = {
+    title: attrText.title || WIDGET_DEFAULTS.title,
+    subtitle: attrText.subtitle || WIDGET_DEFAULTS.subtitle,
+    launcher: attrText.launcher || WIDGET_DEFAULTS.launcher,
+    greeting: attrText.greeting || WIDGET_DEFAULTS.greeting
+  }
 
   const host = document.createElement("div")
   host.id = "support-chat-widget"
@@ -57,11 +84,18 @@
       font-size: 11px; opacity: 0.75; min-width: 0;
       overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
+    .chat-id-row { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
     .chat-id {
-      font-size: 10px; opacity: 0.65; margin-top: 2px;
+      font-size: 10px; opacity: 0.65;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       user-select: text; -webkit-user-select: text;
     }
+    .chat-id-copy {
+      background: transparent; border: 1px solid rgba(255, 255, 255, 0.35); color: #fff;
+      border-radius: 6px; padding: 1px 6px; cursor: pointer; opacity: 0.8;
+      font: 600 10px/1.4 inherit;
+    }
+    .chat-id-copy:hover { opacity: 1; }
     .close {
       background: transparent; border: 0; color: #fff; cursor: pointer;
       font-size: 20px; line-height: 1; padding: 0 4px; opacity: 0.8; flex: 0 0 auto;
@@ -168,7 +202,7 @@
   launcher.type = "button"
   launcher.setAttribute("aria-label", "Open support chat")
   const launcherText = document.createElement("span")
-  launcherText.textContent = "Chat with us"
+  launcherText.textContent = uiText.launcher
   const badge = document.createElement("span")
   badge.className = "badge"
   launcher.appendChild(launcherText)
@@ -187,7 +221,7 @@
   headerTop.className = "header-row"
   const title = document.createElement("div")
   title.className = "title"
-  title.textContent = "Support"
+  title.textContent = uiText.title
   const headerEmail = document.createElement("a")
   headerEmail.className = "header-email"
   headerEmail.hidden = true
@@ -198,7 +232,7 @@
   headerSecond.className = "header-row"
   const subtitle = document.createElement("div")
   subtitle.className = "subtitle"
-  subtitle.textContent = "We usually reply in a few minutes"
+  subtitle.textContent = uiText.subtitle
   const close = document.createElement("button")
   close.className = "close"
   close.type = "button"
@@ -207,13 +241,22 @@
   headerSecond.appendChild(subtitle)
   headerSecond.appendChild(close)
 
+  const chatIdRow = document.createElement("div")
+  chatIdRow.className = "chat-id-row"
+  chatIdRow.hidden = true
   const chatId = document.createElement("div")
   chatId.className = "chat-id"
-  chatId.hidden = true
   chatId.title = "Reference this ID when contacting support"
+  const copyId = document.createElement("button")
+  copyId.className = "chat-id-copy"
+  copyId.type = "button"
+  copyId.textContent = "Copy"
+  copyId.setAttribute("aria-label", "Copy chat ID")
+  chatIdRow.appendChild(chatId)
+  chatIdRow.appendChild(copyId)
   header.appendChild(headerTop)
   header.appendChild(headerSecond)
-  header.appendChild(chatId)
+  header.appendChild(chatIdRow)
   panel.appendChild(header)
 
   const intro = document.createElement("section")
@@ -222,9 +265,10 @@
   intro.setAttribute("aria-label", "Introduce yourself")
   const introText = document.createElement("p")
   introText.className = "intro-text"
-  introText.textContent = "Just one quick question first, could I get your name please so I know who I'm addressing?"
+  introText.textContent = "Just one quick question first — what should I call you? Add an email if you'd like us to follow up outside the chat."
   const nameForm = document.createElement("form")
   nameForm.className = "name-form"
+  nameForm.noValidate = true
   const nameInput = document.createElement("input")
   nameInput.className = "name-input"
   nameInput.type = "text"
@@ -233,10 +277,19 @@
   nameInput.autocomplete = "name"
   nameInput.maxLength = 40
   nameInput.setAttribute("aria-label", "Your name")
+  const emailInput = document.createElement("input")
+  emailInput.className = "name-input"
+  emailInput.type = "email"
+  emailInput.name = "visitor-email"
+  emailInput.placeholder = "Email (optional)"
+  emailInput.autocomplete = "email"
+  emailInput.maxLength = 120
+  emailInput.setAttribute("aria-label", "Email address (optional)")
   const nameSubmit = document.createElement("button")
   nameSubmit.type = "submit"
   nameSubmit.textContent = "Start chat"
   nameForm.appendChild(nameInput)
+  nameForm.appendChild(emailInput)
   nameForm.appendChild(nameSubmit)
   const introStatus = document.createElement("div")
   introStatus.className = "intro-status"
@@ -284,21 +337,30 @@
   let visitorName = ""
   let chatReady = false
   let nameSubmitting = false
+  let chatIdValue = ""
+  let copyResetTimer = 0
+  let rememberOpen = false
   try {
     visitorToken = localStorage.getItem("support-chat-token") || ""
   } catch {
     visitorToken = ""
   }
+  try {
+    rememberOpen = sessionStorage.getItem("support-chat-open") === "1"
+  } catch {
+    rememberOpen = false
+  }
 
   function setVisitorName(name) {
     visitorName = String(name || "").trim().slice(0, 40)
-    subtitle.textContent = visitorName ? `Chatting as ${visitorName}` : "We usually reply in a few minutes"
+    subtitle.textContent = visitorName ? `Chatting as ${visitorName}` : uiText.subtitle
   }
 
   function setChatId(id) {
     if (!id) return
+    chatIdValue = id
     chatId.textContent = `Chat ID: ${id}`
-    chatId.hidden = false
+    chatIdRow.hidden = false
   }
 
   function setSupportEmail(email) {
@@ -306,6 +368,17 @@
     headerEmail.textContent = email
     headerEmail.href = `mailto:${email}`
     headerEmail.hidden = false
+  }
+
+  function applyServerConfig(copy) {
+    if (!copy || typeof copy !== "object") return
+    for (const key of [ "title", "subtitle", "launcher", "greeting" ]) {
+      const remote = configText(copy[key], "", WIDGET_LIMITS[key])
+      uiText[key] = attrText[key] || remote || WIDGET_DEFAULTS[key]
+    }
+    title.textContent = uiText.title
+    launcherText.textContent = uiText.launcher
+    if (!visitorName) subtitle.textContent = uiText.subtitle
   }
 
   function clientMeta() {
@@ -376,6 +449,7 @@
     input.disabled = true
     send.disabled = true
     nameInput.disabled = true
+    emailInput.disabled = true
     nameSubmit.disabled = true
     setStatus("Chat is unavailable from this network.", true)
   }
@@ -389,7 +463,7 @@
   function emptyState() {
     const empty = document.createElement("div")
     empty.className = "empty"
-    empty.textContent = "Send us a message and we'll get back to you here."
+    empty.textContent = uiText.greeting
     log.appendChild(empty)
   }
 
@@ -571,6 +645,7 @@
       })
       .then((data) => {
         if (!data) return
+        applyServerConfig(data.widget)
         setVisitorToken(data.token)
         setChatId(data.chatId)
         setSupportEmail(data.supportEmail)
@@ -580,12 +655,14 @@
         if (!messages.length) emptyState()
         if (!visitorName && !messages.length) showIntro()
         else showChat()
+        if (rememberOpen && !banned) toggle(true)
         connectEvents()
       })
       .catch(() => {
         showChat()
         if (!log.children.length) emptyState()
         setStatus("Could not load history", true)
+        if (rememberOpen && !banned) toggle(true)
         connectEvents()
       })
   }
@@ -607,13 +684,18 @@
       markBanned()
     })
     source.onerror = () => {
-      /* EventSource reconnects on its own */
+      if (!banned) setStatus("Connection lost — reconnecting…", true)
     }
   }
 
   function toggle(nextOpen) {
     open = nextOpen
     panel.hidden = !open
+    try {
+      sessionStorage.setItem("support-chat-open", open ? "1" : "0")
+    } catch {
+      /* storage unavailable */
+    }
     if (open) {
       setUnread(0)
       scrollToBottom()
@@ -624,6 +706,38 @@
 
   launcher.addEventListener("click", () => toggle(!open))
   close.addEventListener("click", () => toggle(false))
+  panel.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && open) toggle(false)
+  })
+
+  copyId.addEventListener("click", () => {
+    if (!chatIdValue) return
+    const finish = (label) => {
+      copyId.textContent = label
+      clearTimeout(copyResetTimer)
+      copyResetTimer = setTimeout(() => {
+        copyId.textContent = "Copy"
+      }, 1500)
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(chatIdValue)
+        .then(() => finish("Copied"))
+        .catch(() => {
+          try {
+            const range = document.createRange()
+            range.selectNodeContents(chatId)
+            const selection = window.getSelection()
+            selection.removeAllRanges()
+            selection.addRange(range)
+            finish("Selected")
+          } catch {
+            finish("Copy failed")
+          }
+        })
+    } else {
+      finish("Copy failed")
+    }
+  })
 
   nameForm.addEventListener("submit", (event) => {
     event.preventDefault()
@@ -635,6 +749,13 @@
       nameInput.focus()
       return
     }
+    const email = emailInput.value.trim()
+    if (email && !emailInput.checkValidity()) {
+      introStatus.textContent = "Please enter a valid email address or leave it blank."
+      introStatus.className = "intro-status error"
+      emailInput.focus()
+      return
+    }
     nameSubmitting = true
     nameSubmit.disabled = true
     introStatus.textContent = ""
@@ -642,7 +763,7 @@
     fetch(`${base}/api/name`, {
       method: "POST",
       headers: apiHeaders({ "content-type": "application/json" }),
-      body: JSON.stringify({ name, ...clientMeta() })
+      body: JSON.stringify({ name, email, ...clientMeta() })
     })
       .then((res) => {
         if (res.status === 403) {
