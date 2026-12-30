@@ -152,10 +152,40 @@
   let open = false
   let unread = 0
   let connected = false
+  let banned = false
+  let visitorToken = ""
+  try {
+    visitorToken = localStorage.getItem("campfire-visitor-token") || ""
+  } catch {
+    visitorToken = ""
+  }
+
+  function setVisitorToken(token) {
+    if (!token || token === visitorToken) return
+    visitorToken = token
+    try {
+      localStorage.setItem("campfire-visitor-token", token)
+    } catch {
+      /* storage unavailable — keep the in-memory token */
+    }
+  }
+
+  function apiHeaders(extra) {
+    const headers = { ...extra }
+    if (visitorToken) headers["x-visitor-token"] = visitorToken
+    return headers
+  }
 
   function setStatus(text, isError) {
     status.textContent = text
     status.className = isError ? "status error" : "status"
+  }
+
+  function markBanned() {
+    banned = true
+    input.disabled = true
+    send.disabled = true
+    setStatus("Chat is unavailable from this network.", true)
   }
 
   function setUnread(count) {
@@ -198,23 +228,32 @@
   }
 
   function loadHistory() {
-    fetch(`${base}/api/messages`, { headers: { accept: "application/json" } })
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+    fetch(`${base}/api/messages`, { headers: apiHeaders({ accept: "application/json" }) })
+      .then((res) => {
+        if (res.status === 403) {
+          markBanned()
+          return null
+        }
+        return res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))
+      })
       .then((data) => {
-        const messages = data.messages || []
-        for (const message of messages) append(message)
+        if (!data) return
+        setVisitorToken(data.token)
+        for (const message of data.messages || []) append(message)
         if (!log.children.length) emptyState()
+        connectEvents()
       })
       .catch(() => {
         if (!log.children.length) emptyState()
         setStatus("Could not load history", true)
+        connectEvents()
       })
   }
 
   function connectEvents() {
-    if (connected) return
+    if (connected || banned || !visitorToken) return
     connected = true
-    const source = new EventSource(`${base}/api/events`)
+    const source = new EventSource(`${base}/api/events?visitor=${encodeURIComponent(visitorToken)}`)
     source.addEventListener("message", (event) => {
       try {
         append(JSON.parse(event.data))
@@ -223,6 +262,10 @@
       }
     })
     source.addEventListener("ready", () => setStatus(""))
+    source.addEventListener("banned", () => {
+      source.close()
+      markBanned()
+    })
     source.onerror = () => {
       /* EventSource reconnects on its own */
     }
@@ -243,16 +286,23 @@
 
   form.addEventListener("submit", (event) => {
     event.preventDefault()
+    if (banned) return
     const text = input.value.trim()
     if (!text) return
     send.disabled = true
     setStatus("Sending…")
     fetch(`${base}/api/messages`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: apiHeaders({ "content-type": "application/json" }),
       body: JSON.stringify({ body: text })
     })
-      .then((res) => (res.ok ? res.json() : res.json().then((err) => Promise.reject(new Error(err.error || `HTTP ${res.status}`)))))
+      .then((res) => {
+        if (res.status === 403) {
+          markBanned()
+          return Promise.reject(new Error("Chat is unavailable from this network."))
+        }
+        return res.ok ? res.json() : res.json().then((err) => Promise.reject(new Error(err.error || `HTTP ${res.status}`)))
+      })
       .then((message) => {
         input.value = ""
         append(message)
@@ -260,12 +310,11 @@
       })
       .catch((err) => setStatus(err.message || "Message failed — try again.", true))
       .finally(() => {
-        send.disabled = false
+        if (!banned) send.disabled = false
         input.focus()
       })
   })
 
   emptyState()
   loadHistory()
-  connectEvents()
 })()

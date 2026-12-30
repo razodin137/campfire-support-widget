@@ -1,77 +1,158 @@
 /* Campfire support widget — visitor widget + agent relay.
  *
- *   API_PORT  (4321): GET /widget.js, GET /api/messages, POST /api/messages,
- *                     GET /api/events (SSE), POST /webhook (Campfire bot webhook)
- *   SITE_PORT (4322): demo website embedding the widget
+ * Each visitor gets their own Campfire conversation: on the first message the
+ * bridge creates a bot named for the visitor's IP and a direct room between
+ * that bot and the support agent (the admin account the bridge signs in as).
+ * Visitor messages post through the bot API; agent replies arrive via the
+ * bot's webhook and fan out to that visitor's widgets over SSE. Banned IPs are
+ * refused at the bridge.
  *
- * Visitor messages go to Campfire through the bot API; agent replies come back
- * through the bot's webhook and are pushed to the widget over SSE.
+ *   API_PORT  (4321): GET /widget.js, GET /api/messages, POST /api/messages,
+ *                     GET /api/events (SSE), POST /webhook (Campfire bot webhook),
+ *                     GET|POST /admin/bans, DELETE /admin/bans/:ip,
+ *                     GET /admin/visitors
+ *   SITE_PORT (4322): demo website embedding the widget
  */
 "use strict"
 
 const http = require("node:http")
 const https = require("node:https")
+const net = require("node:net")
+const crypto = require("node:crypto")
 const fs = require("node:fs")
 const path = require("node:path")
 
 const CAMPFIRE_URL = (process.env.CAMPFIRE_URL || "http://camp.localhost").replace(/\/+$/, "")
-const CAMPFIRE_ROOM_ID = String(process.env.CAMPFIRE_ROOM_ID || "")
-const CAMPFIRE_BOT_KEY = process.env.CAMPFIRE_BOT_KEY || ""
+const CAMPFIRE_ADMIN_EMAIL = process.env.CAMPFIRE_ADMIN_EMAIL || ""
+const CAMPFIRE_ADMIN_PASSWORD = process.env.CAMPFIRE_ADMIN_PASSWORD || ""
+const CAMPFIRE_ADMIN_COOKIE = process.env.CAMPFIRE_ADMIN_COOKIE || ""
+const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${+process.env.API_PORT || 4321}`).replace(/\/+$/, "")
 const WEBHOOK_TOKEN = process.env.WEBHOOK_TOKEN || ""
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ""
+const TRUST_PROXY = Math.max(0, parseInt(process.env.TRUST_PROXY || "0", 10) || 0)
 const PROXY_HOST = process.env.ONCE_PROXY_HOST || "once-proxy"
 const PROXY_PORT = +process.env.ONCE_PROXY_PORT || 80
 const API_PORT = +process.env.API_PORT || 4321
 const SITE_PORT = +process.env.SITE_PORT || 4322
 const PUBLIC_DIR = process.env.PUBLIC_DIR || path.join(__dirname, "public")
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data")
-const HISTORY_FILE = path.join(DATA_DIR, "messages.json")
+const STATE_FILE = path.join(DATA_DIR, "state.json")
 const MAX_BODY = 2000
+const HISTORY_LIMIT = 200
 const SITE_ORIGINS = (process.env.SITE_ORIGINS || `http://localhost:${SITE_PORT},http://127.0.0.1:${SITE_PORT}`)
   .split(",")
   .map((origin) => origin.trim())
   .filter(Boolean)
 
-if (!CAMPFIRE_ROOM_ID || !CAMPFIRE_BOT_KEY) {
-  console.error("campfire-support-widget: set CAMPFIRE_ROOM_ID and CAMPFIRE_BOT_KEY")
+const SESSION_PATH_RE = /\/session/
+const BOT_LIST_ITEM_RE = /<li\b/
+const BOT_EDIT_RE = /\/account\/bots\/(\d+)\/edit/
+const BOT_BEARER_RE = /Bearer ([A-Za-z0-9-]+)/
+const ROOM_BOT_KEY_RE = /\/rooms\/\d+\/([A-Za-z0-9-]+)\/messages/
+const ROOM_PATH_RE = /\/rooms\/(\d+)/
+const HTML_AMP_RE = /&/g
+const HTML_LT_RE = /</g
+const HTML_GT_RE = />/g
+const HTML_QUOTE_RE = /"/g
+const HTML_TAG_RE = /<[^>]*>/g
+const SPACE_RUN_RE = /\s+/g
+
+const hasAdminLogin = Boolean(CAMPFIRE_ADMIN_EMAIL && CAMPFIRE_ADMIN_PASSWORD)
+if (!CAMPFIRE_ADMIN_COOKIE && !hasAdminLogin) {
+  console.error("campfire-support-widget: set CAMPFIRE_ADMIN_EMAIL and CAMPFIRE_ADMIN_PASSWORD (or CAMPFIRE_ADMIN_COOKIE)")
   process.exit(1)
 }
 
-const BOT_USER_ID = CAMPFIRE_BOT_KEY.split("-")[0]
+// --- state: visitors, bans, message history ---------------------------------
 
-// --- history and SSE fan-out ------------------------------------------------
-
-let history = []
+let state = { visitors: {}, bans: {} }
 try {
-  history = JSON.parse(fs.readFileSync(HISTORY_FILE, "utf8"))
-  if (!Array.isArray(history)) history = []
+  const loaded = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"))
+  if (loaded && typeof loaded === "object") {
+    state = { visitors: loaded.visitors || {}, bans: loaded.bans || {} }
+  }
 } catch {
-  history = []
+  /* first boot */
 }
 
-const seen = new Set(history.map((message) => message.id))
-const clients = new Set()
-
-function saveHistory() {
+function saveState() {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true })
-    fs.writeFileSync(HISTORY_FILE, JSON.stringify(history))
+    fs.writeFileSync(STATE_FILE, JSON.stringify(state))
   } catch (err) {
-    console.warn("history save failed:", err.message)
+    console.warn("state save failed:", err.message)
   }
 }
 
-function remember(message) {
-  if (seen.has(message.id)) return false
-  seen.add(message.id)
-  history.push(message)
-  if (history.length > 200) history = history.slice(-200)
-  saveHistory()
-  const chunk = `event: message\ndata: ${JSON.stringify(message)}\n\n`
+const clientsByVisitor = new Map()
+const provisioning = new Map()
+
+function sendToVisitor(token, event, data) {
+  const clients = clientsByVisitor.get(token)
+  if (!clients) return
+  const chunk = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
   for (const client of clients) client.write(chunk)
+}
+
+function appendMessage(visitor, message) {
+  if (visitor.messages.some((existing) => existing.id === message.id)) return false
+  visitor.messages.push(message)
+  if (visitor.messages.length > HISTORY_LIMIT) visitor.messages = visitor.messages.slice(-HISTORY_LIMIT)
+  saveState()
+  sendToVisitor(visitor.token, "message", message)
   return true
 }
 
-// --- Campfire bot API -------------------------------------------------------
+function disconnectVisitor(token) {
+  const clients = clientsByVisitor.get(token)
+  if (!clients) return
+  for (const client of clients) {
+    client.write("event: banned\ndata: {}\n\n")
+    client.end()
+  }
+  clientsByVisitor.delete(token)
+}
+
+function sameToken(left, right) {
+  const a = Buffer.from(String(left))
+  const b = Buffer.from(String(right))
+  return a.length === b.length && crypto.timingSafeEqual(a, b)
+}
+
+// --- client IP --------------------------------------------------------------
+
+function normalizeIp(value) {
+  const trimmed = String(value || "").trim()
+  const stripped = trimmed.startsWith("::ffff:") ? trimmed.slice(7) : trimmed
+  return net.isIP(stripped) ? stripped : ""
+}
+
+/** With TRUST_PROXY set (number of proxies in front of the bridge), read the
+ *  client address from X-Forwarded-For; otherwise use the socket address. */
+function clientIp(req) {
+  if (TRUST_PROXY > 0) {
+    const forwarded = req.headers["x-forwarded-for"]
+    if (typeof forwarded === "string" && forwarded.trim()) {
+      const parts = forwarded.split(",").map((part) => part.trim()).filter(Boolean)
+      const index = Math.max(0, parts.length - TRUST_PROXY)
+      const ip = normalizeIp(parts[index])
+      if (ip) return ip
+    }
+  }
+  return normalizeIp(req.socket.remoteAddress) || "unknown"
+}
+
+function isBannedIp(ip) {
+  return Boolean(ip && state.bans[ip])
+}
+
+function isVisitorBanned(visitor) {
+  if (!visitor) return false
+  const ips = Array.isArray(visitor.ips) && visitor.ips.length ? visitor.ips : [ visitor.ip ]
+  return ips.some((entry) => isBannedIp(entry))
+}
+
+// --- Campfire HTTP client ---------------------------------------------------
 
 /** *.localhost hosts are reached through the local once-proxy (which routes by
  *  Host header); any other host (a real Campfire deployment) is dialed directly. */
@@ -92,7 +173,13 @@ function campfireRequest(urlStr, { method = "GET", headers = {}, body = null, ti
     const req = lib.request(opts, (res) => {
       const chunks = []
       res.on("data", (chunk) => chunks.push(chunk))
-      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks) }))
+      res.on("end", () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        setCookies: res.headers["set-cookie"] || [],
+        location: res.headers.location || "",
+        body: Buffer.concat(chunks)
+      }))
       res.on("error", reject)
     })
     req.setTimeout(timeout, () => req.destroy(new Error("campfire request timed out")))
@@ -102,12 +189,179 @@ function campfireRequest(urlStr, { method = "GET", headers = {}, body = null, ti
   })
 }
 
-async function postToCampfire(text) {
+// --- Campfire admin session (bot + direct room provisioning) ----------------
+
+let adminSession = null
+
+function campfireOrigin() {
+  return new URL(CAMPFIRE_URL).origin
+}
+
+function resetAdminSession() {
+  if (!CAMPFIRE_ADMIN_COOKIE) adminSession = null
+}
+
+async function signInAdmin() {
+  const body = new URLSearchParams({
+    email_address: CAMPFIRE_ADMIN_EMAIL,
+    password: CAMPFIRE_ADMIN_PASSWORD
+  }).toString()
+  const res = await campfireRequest(`${CAMPFIRE_URL}/session`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: campfireOrigin(),
+      "sec-fetch-site": "same-origin"
+    },
+    body
+  })
+  const cookies = res.setCookies
+    .map((header) => header.split(";")[0].trim())
+    .filter((pair) => pair.startsWith("session_token=") || pair.startsWith("_campfire_session="))
+  if (res.status !== 302 || !cookies.some((pair) => pair.startsWith("session_token="))) {
+    throw new Error(`campfire admin sign-in failed (${res.status})`)
+  }
+  return cookies.join("; ")
+}
+
+async function adminCookie() {
+  if (!adminSession) {
+    const cookie = CAMPFIRE_ADMIN_COOKIE || await signInAdmin()
+    adminSession = { cookie }
+  }
+  return adminSession.cookie
+}
+
+async function adminGet(pathname) {
+  const cookie = await adminCookie()
+  return campfireRequest(`${CAMPFIRE_URL}${pathname}`, { headers: { cookie } })
+}
+
+async function adminPost(pathname, form, retry = true) {
+  const cookie = await adminCookie()
+  const res = await campfireRequest(`${CAMPFIRE_URL}${pathname}`, {
+    method: "POST",
+    headers: {
+      cookie,
+      origin: campfireOrigin(),
+      "sec-fetch-site": "same-origin",
+      "content-type": "application/x-www-form-urlencoded"
+    },
+    body: new URLSearchParams(form).toString()
+  })
+  const sentBackToLogin = res.status === 302 && SESSION_PATH_RE.test(res.location)
+  if (retry && (res.status === 401 || res.status === 403 || sentBackToLogin)) {
+    resetAdminSession()
+    return adminPost(pathname, form, false)
+  }
+  return res
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(HTML_AMP_RE, "&amp;")
+    .replace(HTML_LT_RE, "&lt;")
+    .replace(HTML_GT_RE, "&gt;")
+    .replace(HTML_QUOTE_RE, "&quot;")
+}
+
+/** Find a bot on Campfire's Bots page and read its id and key. Campfire shows
+ *  the key in curl snippets for the bot's non-direct rooms; new bots join open
+ *  rooms automatically, so an instance with an open room always shows it. */
+async function findBot(name) {
+  const res = await adminGet("/account/bots")
+  if (res.status !== 200) throw new Error(`campfire bots page failed (${res.status})`)
+  const html = res.body.toString("utf8")
+  const block = html.split(BOT_LIST_ITEM_RE).slice(1).find((part) => part.includes(`<strong>${escapeHtml(name)}</strong>`))
+  if (!block) return null
+  const idMatch = block.match(BOT_EDIT_RE)
+  const keyMatch = block.match(BOT_BEARER_RE) || block.match(ROOM_BOT_KEY_RE)
+  if (!idMatch || !keyMatch) {
+    throw new Error("could not read the bot key from Campfire's Bots page (the bot needs an open room)")
+  }
+  return { id: Number(idMatch[1]), key: keyMatch[1] }
+}
+
+function botNameFor(visitor) {
+  return `Visitor ${visitor.ip} (${visitor.token.slice(0, 4)})`
+}
+
+async function provisionConversation(visitor) {
+  const botName = botNameFor(visitor)
+  let bot = await findBot(botName)
+  if (!bot) {
+    const webhookUrl = `${PUBLIC_URL}/webhook${WEBHOOK_TOKEN ? `?token=${encodeURIComponent(WEBHOOK_TOKEN)}` : ""}`
+    const res = await adminPost("/account/bots", { "user[name]": botName, "user[webhook_url]": webhookUrl })
+    if (res.status !== 302) throw new Error(`campfire bot create failed (${res.status})`)
+    bot = await findBot(botName)
+    if (!bot) throw new Error("campfire created the bot but it is not listed on the Bots page")
+  }
+
+  const roomRes = await adminPost("/rooms/directs", { "user_ids[]": String(bot.id) })
+  const roomMatch = (roomRes.location || "").match(ROOM_PATH_RE)
+  if (roomRes.status !== 302 || !roomMatch) throw new Error(`campfire direct room create failed (${roomRes.status})`)
+
+  visitor.botId = bot.id
+  visitor.botKey = bot.key
+  visitor.botName = botName
+  visitor.roomId = Number(roomMatch[1])
+  saveState()
+  console.log(`campfire-support-widget: visitor ${visitor.token.slice(0, 8)} from ${visitor.ip} → bot ${bot.id}, room ${visitor.roomId}`)
+  return visitor
+}
+
+function ensureConversation(visitor) {
+  if (visitor.botKey && visitor.roomId) return Promise.resolve(visitor)
+  if (provisioning.has(visitor.token)) return provisioning.get(visitor.token)
+  const task = provisionConversation(visitor).finally(() => provisioning.delete(visitor.token))
+  provisioning.set(visitor.token, task)
+  return task
+}
+
+async function postToCampfire(visitor, text) {
   const res = await campfireRequest(
-    `${CAMPFIRE_URL}/rooms/${CAMPFIRE_ROOM_ID}/${CAMPFIRE_BOT_KEY}/messages.json`,
+    `${CAMPFIRE_URL}/rooms/${visitor.roomId}/${visitor.botKey}/messages.json`,
     { method: "POST", headers: { "content-type": "text/plain" }, body: text }
   )
   if (res.status !== 201) throw new Error(`campfire bot post failed (${res.status})`)
+}
+
+// --- visitors ---------------------------------------------------------------
+
+function visitorToken(req, url) {
+  const header = req.headers["x-visitor-token"]
+  if (typeof header === "string" && header.trim()) return header.trim()
+  return url.searchParams.get("visitor") || ""
+}
+
+function getVisitor(token) {
+  return token && state.visitors[token] ? state.visitors[token] : null
+}
+
+function createVisitor(ip) {
+  const token = crypto.randomBytes(16).toString("hex")
+  const now = Date.now()
+  const visitor = { token, ip, ips: [ ip ], createdAt: now, lastSeenAt: now, messages: [] }
+  state.visitors[token] = visitor
+  saveState()
+  return visitor
+}
+
+function touchVisitor(visitor, ip) {
+  if (!Array.isArray(visitor.ips)) visitor.ips = [ visitor.ip ].filter(Boolean)
+  if (ip && !visitor.ips.includes(ip)) {
+    visitor.ips.push(ip)
+    if (visitor.ips.length > 20) visitor.ips = visitor.ips.slice(-20)
+    saveState()
+  }
+  visitor.lastSeenAt = Date.now()
+}
+
+function visitorOrCreate(req, url, ip) {
+  let visitor = getVisitor(visitorToken(req, url))
+  if (!visitor) visitor = createVisitor(ip)
+  else touchVisitor(visitor, ip)
+  return visitor
 }
 
 // --- HTTP helpers -----------------------------------------------------------
@@ -136,7 +390,7 @@ function corsHeaders(req) {
     return {
       "access-control-allow-origin": origin,
       "access-control-allow-methods": "GET, POST, OPTIONS",
-      "access-control-allow-headers": "content-type",
+      "access-control-allow-headers": "content-type, x-visitor-token",
       "vary": "origin"
     }
   }
@@ -174,7 +428,85 @@ function sendFile(res, file, type) {
 }
 
 function stripTags(html) {
-  return String(html || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim()
+  return String(html || "").replace(HTML_TAG_RE, " ").replace(SPACE_RUN_RE, " ").trim()
+}
+
+function adminAuthorized(req, url) {
+  if (!ADMIN_TOKEN) return false
+  const header = req.headers.authorization || ""
+  const bearer = header.startsWith("Bearer ") ? header.slice(7).trim() : ""
+  return sameToken(bearer, ADMIN_TOKEN) || sameToken(url.searchParams.get("token") || "", ADMIN_TOKEN)
+}
+
+async function handleAdmin(req, res, url) {
+  const { pathname } = url
+  if (!adminAuthorized(req, url)) {
+    sendJson(res, 403, { error: "admin token required" })
+    return
+  }
+
+  if (pathname === "/admin/visitors" && req.method === "GET") {
+    const visitors = Object.values(state.visitors).map((visitor) => ({
+      token: visitor.token,
+      ip: visitor.ip,
+      ips: Array.isArray(visitor.ips) ? visitor.ips : [ visitor.ip ],
+      botId: visitor.botId || null,
+      botName: visitor.botName || null,
+      roomId: visitor.roomId || null,
+      banned: isVisitorBanned(visitor),
+      createdAt: visitor.createdAt,
+      lastSeenAt: visitor.lastSeenAt,
+      messages: visitor.messages.length
+    }))
+    sendJson(res, 200, { visitors })
+    return
+  }
+
+  if (pathname === "/admin/bans" && req.method === "GET") {
+    sendJson(res, 200, { bans: Object.values(state.bans) })
+    return
+  }
+
+  if (pathname === "/admin/bans" && req.method === "POST") {
+    const raw = await readBody(req, 8 * 1024)
+    let payload
+    try {
+      payload = JSON.parse(raw)
+    } catch {
+      sendJson(res, 400, { error: "invalid json" })
+      return
+    }
+    const ip = normalizeIp(payload.ip)
+    if (!ip) {
+      sendJson(res, 422, { error: "valid ip required" })
+      return
+    }
+    const ban = { ip, reason: String(payload.reason || "").trim().slice(0, 200), at: Date.now() }
+    state.bans[ip] = ban
+    saveState()
+    for (const visitor of Object.values(state.visitors)) {
+      const ips = Array.isArray(visitor.ips) && visitor.ips.length ? visitor.ips : [ visitor.ip ]
+      if (ips.includes(ip)) disconnectVisitor(visitor.token)
+    }
+    console.log(`campfire-support-widget: banned ${ip}${ban.reason ? ` (${ban.reason})` : ""}`)
+    sendJson(res, 201, ban)
+    return
+  }
+
+  if (pathname.startsWith("/admin/bans/") && req.method === "DELETE") {
+    const ip = normalizeIp(decodeURIComponent(pathname.slice("/admin/bans/".length)))
+    if (!ip || !state.bans[ip]) {
+      sendJson(res, 404, { error: "ban not found" })
+      return
+    }
+    delete state.bans[ip]
+    saveState()
+    console.log(`campfire-support-widget: unbanned ${ip}`)
+    sendEmpty(res, 204)
+    return
+  }
+
+  sendJson(res, 404, { error: "not found" })
 }
 
 // --- API server -------------------------------------------------------------
@@ -203,28 +535,61 @@ const apiServer = http.createServer(async (req, res) => {
       return
     }
 
+    if (pathname.startsWith("/admin/")) {
+      await handleAdmin(req, res, url)
+      return
+    }
+
     if (pathname === "/api/messages" && req.method === "GET") {
-      sendJson(res, 200, { messages: history }, corsHeaders(req))
+      const ip = clientIp(req)
+      if (isBannedIp(ip)) {
+        sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
+        return
+      }
+      const visitor = visitorOrCreate(req, url, ip)
+      if (isVisitorBanned(visitor)) {
+        sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
+        return
+      }
+      sendJson(res, 200, { token: visitor.token, messages: visitor.messages }, corsHeaders(req))
       return
     }
 
     if (pathname === "/api/events" && req.method === "GET") {
+      const ip = clientIp(req)
+      const visitor = getVisitor(visitorToken(req, url))
+      if (!visitor || isBannedIp(ip) || isVisitorBanned(visitor)) {
+        sendEmpty(res, 403)
+        return
+      }
+      touchVisitor(visitor, ip)
       res.writeHead(200, { "content-type": "text/event-stream",
         "cache-control": "no-cache",
         "connection": "keep-alive",
         "x-accel-buffering": "no",
         ...corsHeaders(req) })
       res.write("event: ready\ndata: {}\n\n")
+      let clients = clientsByVisitor.get(visitor.token)
+      if (!clients) {
+        clients = new Set()
+        clientsByVisitor.set(visitor.token, clients)
+      }
       clients.add(res)
       const keepalive = setInterval(() => res.write(": keepalive\n\n"), 20000)
       req.on("close", () => {
         clearInterval(keepalive)
         clients.delete(res)
+        if (!clients.size) clientsByVisitor.delete(visitor.token)
       })
       return
     }
 
     if (pathname === "/api/messages" && req.method === "POST") {
+      const ip = clientIp(req)
+      if (isBannedIp(ip)) {
+        sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
+        return
+      }
       const raw = await readBody(req, MAX_BODY * 8)
       let payload
       try {
@@ -243,23 +608,29 @@ const apiServer = http.createServer(async (req, res) => {
         return
       }
 
-      await postToCampfire(text)
+      const visitor = visitorOrCreate(req, url, ip)
+      if (isVisitorBanned(visitor)) {
+        sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
+        return
+      }
+      await ensureConversation(visitor)
+      await postToCampfire(visitor, text)
       const message = {
-        id: `v-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        id: `v-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
         role: "visitor",
         author: "You",
         body: text,
         at: Date.now()
       }
-      remember(message)
+      appendMessage(visitor, message)
       sendJson(res, 201, message, corsHeaders(req))
       return
     }
 
-    // Campfire bot webhook: an agent posted in the room. Answer 200 with an
-    // empty body so the bot doesn't post an automatic reply of its own.
+    // Campfire bot webhook: an agent posted in a visitor's direct room. Answer
+    // 200 with an empty body so the bot doesn't post an automatic reply.
     if (pathname === "/webhook" && req.method === "POST") {
-      if (WEBHOOK_TOKEN && url.searchParams.get("token") !== WEBHOOK_TOKEN) {
+      if (WEBHOOK_TOKEN && !sameToken(url.searchParams.get("token") || "", WEBHOOK_TOKEN)) {
         sendEmpty(res, 403)
         return
       }
@@ -272,8 +643,15 @@ const apiServer = http.createServer(async (req, res) => {
         return
       }
 
+      const roomId = payload.room && payload.room.id != null ? Number(payload.room.id) : null
+      const visitor = Object.values(state.visitors).find((candidate) => candidate.roomId === roomId)
+      if (!visitor) {
+        sendEmpty(res, 200)
+        return
+      }
+
       const creatorId = payload.user && payload.user.id != null ? String(payload.user.id) : ""
-      if (creatorId && creatorId === BOT_USER_ID) {
+      if (creatorId && creatorId === String(visitor.botId)) {
         sendEmpty(res, 200)
         return
       }
@@ -283,7 +661,7 @@ const apiServer = http.createServer(async (req, res) => {
         ? (payload.message.body.plain || stripTags(payload.message.body.html))
         : ""
       if (body) {
-        remember({
+        appendMessage(visitor, {
           id: messageId,
           role: "agent",
           author: (payload.user && payload.user.name) || "Support",
@@ -330,7 +708,7 @@ const siteServer = http.createServer((req, res) => {
 })
 
 apiServer.listen(API_PORT, () => {
-  console.log(`campfire-support-widget: api + widget on :${API_PORT}, room ${CAMPFIRE_ROOM_ID}`)
+  console.log(`campfire-support-widget: api + widget on :${API_PORT}`)
 })
 
 siteServer.listen(SITE_PORT, () => {

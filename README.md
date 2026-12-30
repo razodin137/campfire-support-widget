@@ -2,9 +2,9 @@
 
 An embeddable customer-support chat box for any website, backed by a self-hosted
 [Campfire](https://github.com/basecamp/once-campfire) instance. Visitors get a
-small messenger-style launcher in the corner of your site; your team answers
-from Campfire itself, in a normal room, with normal mentions, search, and
-history.
+small messenger-style launcher in the corner of your site; each visitor gets
+their own Campfire bot and direct room, named for their IP, so your team can
+tell twenty visitors apart and ban problem addresses from the bridge.
 
 No npm dependencies. Runs on Node 22+ or as a small Docker container, and
 embeds on plain HTML, Ghost CMS, or WordPress with one `<script>` tag.
@@ -13,154 +13,131 @@ embeds on plain HTML, Ghost CMS, or WordPress with one `<script>` tag.
 
 ```mermaid
 flowchart LR
-  W[Widget on your site<br/>widget.js] -->|POST /api/messages| B[Bridge<br/>server.js]
-  B -->|bot API post| C[Campfire room<br/>bot + agent]
+  W[Widget on your site<br/>widget.js] -->|token, POST /api/messages| B[Bridge<br/>server.js]
+  B -->|creates bot + direct room| C[Campfire<br/>Visitor IP bot ↔ agent]
+  B -->|bot API post| C
   C -->|agent reply| H[Bot webhook<br/>POST /webhook]
   H --> B
   B -->|SSE /api/events| W
   A[Agent in Campfire] --> C
 ```
 
-- **Widget → Campfire.** The widget posts to the bridge. The bridge posts the
-  text to Campfire through the bot API
-  (`POST /rooms/:room_id/:bot_key/messages`), so it shows up in the room as the
-  bot user.
-- **Campfire → widget.** When an agent replies in the room, Campfire POSTs the
-  message to the bot's webhook URL (the bridge). The bridge pushes it to open
-  widgets over Server-Sent Events.
+- **One conversation per visitor.** On a visitor's first message the bridge
+  signs in to Campfire as your administrator account, creates a bot named
+  `Visitor <ip> (<token4>)`, and opens a direct room between that bot and the
+  agent. The message is posted through the bot API, so it appears as that
+  visitor's own DM. Twenty visitors means twenty distinct DMs, each labelled
+  with its IP.
+- **Visitor identity.** The browser keeps a random visitor token in
+  `localStorage` (`campfire-visitor-token`) and sends it as `X-Visitor-Token`.
+  The bridge records the IP the request came from (and keeps a list of IPs the
+  visitor has used), so a returning visitor keeps the same conversation and a
+  banned IP is still refused even if the visitor clears storage.
+- **Agent replies.** When the agent replies in the visitor's direct room,
+  Campfire POSTs the message to that bot's webhook (the bridge). The bridge
+  routes it to that visitor's open widgets over SSE. In direct rooms every
+  agent message fires the webhook; in open or group rooms a bot is notified
+  only when `@mentioned`, which is why the bridge opens a direct room.
 - **Why not embed Campfire directly?** Campfire has no guest access or
-  embeddable UI. Its session cookie is SameSite=Lax and signing visitors into
-  your team's Campfire account would expose the rest of the workspace. The bot
-  key also grants read/write access to the room, so it stays on the bridge and
-  never reaches the browser.
-
-The bot's webhook only fires for messages from _other_ members, so the bot
-doesn't echo its own visitor posts. In a **direct room** (bot + agent) every
-agent message fires the webhook. In an open or group room the bot is notified
-only when it is `@mentioned`, which is why the provisioning script creates a
-direct room.
-
-## Repository layout
-
-```
-server.js                     bridge: widget API, SSE, Campfire bot API, webhook
-public/widget.js              embeddable widget (shadow DOM, styles isolated)
-public/index.html, index.css  demo storefront that loads the widget
-scripts/provision-campfire.rb creates the Campfire bot + direct room
-Dockerfile, docker-compose.yml
-.env.example
-```
+  embeddable UI, and its session cookie is SameSite=Lax. Signing visitors into
+  your team's Campfire account would expose the rest of the workspace. Bot keys
+  and the admin session stay on the bridge and never reach the browser.
 
 ## Requirements
 
 - Node 22+ (or Docker)
-- A running Campfire instance with a user account that can administer bots and
-  create rooms
+- A running Campfire instance with an **administrator** account. That account
+  is the support agent: visitor DMs appear in its sidebar. The bridge uses it
+  to create bots and direct rooms.
+- At least one **open room** in Campfire (the default `All Talk` room). New
+  bots join open rooms automatically, and Campfire's Bots page shows a bot's
+  key in the curl snippet for its open rooms. The bridge reads each new bot's
+  key from that page; with no open room it cannot read the key and reports an
+  error.
 - A place to run the bridge that Campfire can reach (for the webhook) and that
-  browsers can reach (for `widget.js` and the API)
+  browsers can reach (for `widget.js`, the API, and SSE)
 
-## 1. Create the bot and room in Campfire
+## Repository layout
 
-The provisioning script creates (or updates) a bot named `Website Visitor` and
-a direct room between it and an agent, prints the bot key and room id, and
-wires the webhook.
-
-Run it inside the Campfire app:
-
-```sh
-docker exec -i \
-  -e WEBHOOK_URL="http://campfire-support-widget:4321/webhook" \
-  <campfire-container> bin/rails runner - < scripts/provision-campfire.rb
+```
+server.js                     bridge: widget API, SSE, Campfire provisioning, webhook, bans
+public/widget.js              embeddable widget (shadow DOM, styles isolated)
+public/index.html, index.css  demo storefront that loads the widget
+Dockerfile, docker-compose.yml
+.env.example
 ```
 
-Output:
-
-```text
-CAMPFIRE_ROOM_ID=2
-CAMPFIRE_BOT_KEY=2-xxxxxxxxxxxx
-```
-
-- `WEBHOOK_URL` is where Campfire will POST agent replies. It must be reachable
-  from the Campfire container. On a Once deployment, attach the bridge container
-  to the `once` Docker network and use the bridge's container name
-  (`http://campfire-support-widget:4321/webhook`). If the bridge is public over
-  HTTPS, use `https://chat.example.com/webhook`.
-- Add `?token=<secret>` and set `WEBHOOK_TOKEN` in the bridge's `.env` to
-  reject webhook calls with the wrong token. For example:
-  `WEBHOOK_URL="http://campfire-support-widget:4321/webhook?token=change-me"`.
-- `BOT_NAME` overrides the bot's display name. `AGENT_EMAIL` picks the agent
-  the direct room is opened with; it defaults to the first administrator.
-- Re-running the script is safe: it reuses the bot, updates the webhook URL,
-  and reuses the direct room.
-
-Prefer clicking through Campfire? **Account → Bots → New bot** with the webhook
-URL, then **Direct messages → New message** with that bot. Use a bot key from
-the bot's page.
-
-On a Once instance, the Campfire container name looks like
-`once-app-once-campfire.<id>`:
-
-```sh
-docker ps --filter ancestor=ghcr.io/basecamp/once-campfire --format '{{.Names}}'
-```
-
-## 2. Configure and run the bridge
+## 1. Configure the bridge
 
 ```sh
 cp .env.example .env
-$EDITOR .env   # set CAMPFIRE_ROOM_ID, CAMPFIRE_BOT_KEY, SITE_ORIGINS
+$EDITOR .env
 ```
 
-| Variable           | Default                                       | Purpose                                                                                    |
-| ------------------ | --------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `CAMPFIRE_ROOM_ID` | required                                      | Direct room id printed by the provisioning script                                          |
-| `CAMPFIRE_BOT_KEY` | required                                      | Bot key (`<id>-<token>`) printed by the provisioning script                                |
-| `CAMPFIRE_URL`     | `http://camp.localhost`                       | Campfire base URL. `*.localhost` goes through `once-proxy`; other URLs are dialed directly |
-| `WEBHOOK_TOKEN`    | unset                                         | When set, `POST /webhook` requires `?token=<same value>`                                   |
-| `API_PORT`         | `4321`                                        | Bridge port: widget, API, SSE, webhook                                                     |
-| `SITE_PORT`        | `4322`                                        | Demo storefront port (ignore in production)                                                |
-| `SITE_ORIGINS`     | `http://localhost:4322,http://127.0.0.1:4322` | Comma-separated browser origins allowed to call `/api/*` and open `/api/events`            |
-| `ONCE_PROXY_HOST`  | `once-proxy`                                  | Local Once proxy host, used only for `*.localhost` Campfire URLs                           |
-| `ONCE_PROXY_PORT`  | `80`                                          | Local Once proxy port                                                                      |
-| `PUBLIC_DIR`       | `./public`                                    | Where `widget.js` and the demo site live                                                   |
-| `DATA_DIR`         | `./data`                                      | Where the bridge persists message history (`messages.json`)                                |
+The essentials:
 
-Run with Node:
+```dotenv
+CAMPFIRE_URL=http://camp.localhost
+
+# The Campfire administrator who answers visitor DMs. Pick one sign-in method:
+CAMPFIRE_ADMIN_EMAIL=you@example.com
+CAMPFIRE_ADMIN_PASSWORD=your-password
+# CAMPFIRE_ADMIN_COOKIE=session_token=...; _campfire_session=...
+
+# Where Campfire reaches the bridge's /webhook endpoint
+PUBLIC_URL=http://campfire-support-widget:4321
+
+# Optional but recommended on a public bridge
+WEBHOOK_TOKEN=change-me
+ADMIN_TOKEN=change-me-too
+
+# Browser origins allowed to call the API (comma-separated)
+SITE_ORIGINS=https://www.example.com
+```
+
+`CAMPFIRE_ADMIN_COOKIE` is an alternative to storing a password: sign in to
+Campfire in a browser and copy the `session_token` and `_campfire_session`
+cookies from DevTools (Application → Cookies). The cookie is only as long-lived
+as that browser session; password sign-in re-authenticates automatically when
+the session expires.
+
+`PUBLIC_URL` must be reachable from the Campfire container. On a Once
+deployment, attach the bridge container to the `once` Docker network and use
+the bridge's container name (`http://campfire-support-widget:4321`). If the
+bridge is public over HTTPS, use `https://chat.example.com`.
+
+## 2. Run the bridge
+
+With Docker Compose:
+
+```sh
+docker compose up -d --build
+docker network connect once campfire-support-widget   # Once deployments
+```
+
+Or with Node:
 
 ```sh
 npm start
 ```
 
-Or with Docker Compose:
-
-```sh
-docker compose up -d --build
-```
-
-The bridge listens on `127.0.0.1:4321` (widget/API/webhook) and
-`127.0.0.1:4322` (demo site). For a Once deployment, let Campfire resolve the
-bridge by container name:
-
-```sh
-docker network connect once campfire-support-widget
-```
-
-Then open the demo storefront at `http://localhost:4322/`, send a message, and
-check the `Website Visitor` direct room in Campfire. Reply in Campfire and the
-answer appears in the widget live. Health check: `GET http://localhost:4321/up`.
+The bridge listens on `127.0.0.1:4321` (widget, API, SSE, webhook, admin) and
+`127.0.0.1:4322` (demo storefront). Open the demo at `http://localhost:4322/`,
+send a message, and check Campfire: a direct message from
+`Visitor <your-ip> (<id>)` appears with your message. Reply in that room and
+the answer shows up in the widget live. Health check: `GET http://localhost:4321/up`.
 
 ## 3. Embed the widget on your site
 
 Add one script tag to the site; the widget derives the bridge URL from its own
-`src`, so the site and bridge can live on different origins (normal deployment)
-or the same origin.
+`src`, so the site and bridge can live on different origins.
 
 ```html
 <script src="https://chat.example.com/widget.js" defer></script>
 ```
 
-Put the bridge's public origin (`https://chat.example.com`) in `SITE_ORIGINS`
-for the site's browser origin, for example:
+Put the bridge's public origin in `SITE_ORIGINS` for the site's browser origin,
+for example:
 
 ```dotenv
 SITE_ORIGINS=https://www.example.com,https://blog.example.com
@@ -212,38 +189,98 @@ Any of these work; pick one:
 Add the WordPress site's origin (for example `https://www.example.com`) to
 `SITE_ORIGINS`.
 
+## Distinguishing visitors and banning IPs
+
+Each visitor's bot is named `Visitor <ip> (<first 4 token chars>)`, and its
+direct room is labelled with that name in the agent's sidebar. The IP comes
+from the socket address by default. Behind a reverse proxy (Once's proxy,
+nginx, Caddy, a load balancer), set `TRUST_PROXY` to the number of proxies in
+front of the bridge — typically `1` — so the client IP is read from the
+rightmost entry of `X-Forwarded-For`. Never trust `X-Forwarded-For` when
+clients can reach the bridge directly; leave `TRUST_PROXY=0` in that case.
+
+The admin API is available when `ADMIN_TOKEN` is set and uses
+`Authorization: Bearer <ADMIN_TOKEN>`:
+
+```sh
+# List known visitors (token, ip, ips, bot, room, message count, banned)
+curl -H "Authorization: Bearer $ADMIN_TOKEN" https://chat.example.com/admin/visitors
+
+# Ban an IP
+curl -X POST https://chat.example.com/admin/bans \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"ip":"203.0.113.7","reason":"spam"}'
+
+# List bans / lift one
+curl -H "Authorization: Bearer $ADMIN_TOKEN" https://chat.example.com/admin/bans
+curl -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" https://chat.example.com/admin/bans/203.0.113.7
+```
+
+Banning an IP refuses `GET/POST /api/messages` and `GET /api/events` from that
+address with `403`, sends a `banned` SSE event to open widgets from that IP
+(they disable the composer and show "Chat is unavailable from this network."),
+and also blocks any visitor token that has previously used that IP. Unbanning
+restores access.
+
+IP bans are blunt: visitors behind the same office or carrier NAT share an
+address, and a determined visitor can switch to a VPN. Use them for obvious
+spam, not as the only defense; rate-limit at your reverse proxy too.
+
+## Configuration
+
+| Variable                  | Default                                       | Purpose                                                                                    |
+| ------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `CAMPFIRE_URL`            | `http://camp.localhost`                       | Campfire base URL. `*.localhost` goes through `once-proxy`; other URLs are dialed directly |
+| `CAMPFIRE_ADMIN_EMAIL`    | —                                             | Administrator account the bridge signs in as (the support agent)                           |
+| `CAMPFIRE_ADMIN_PASSWORD` | —                                             | Password for that account                                                                  |
+| `CAMPFIRE_ADMIN_COOKIE`   | —                                             | Alternative to email + password: raw `session_token`/`_campfire_session` cookie string     |
+| `PUBLIC_URL`              | `http://localhost:<API_PORT>`                 | Base URL Campfire uses to reach `/webhook`; also used in bot webhook URLs                  |
+| `WEBHOOK_TOKEN`           | unset                                         | When set, `POST /webhook` requires `?token=<same value>`                                   |
+| `ADMIN_TOKEN`             | unset                                         | Bearer token for `/admin/bans` and `/admin/visitors`; unset disables the admin API         |
+| `TRUST_PROXY`             | `0`                                           | Number of trusted reverse proxies; `1` reads the client IP from `X-Forwarded-For`          |
+| `API_PORT`                | `4321`                                        | Bridge port: widget, API, SSE, webhook, admin                                              |
+| `SITE_PORT`               | `4322`                                        | Demo storefront port (ignore in production)                                                |
+| `SITE_ORIGINS`            | `http://localhost:4322,http://127.0.0.1:4322` | Comma-separated browser origins allowed to call `/api/*` and open `/api/events`            |
+| `ONCE_PROXY_HOST`         | `once-proxy`                                  | Local Once proxy host, used only for `*.localhost` Campfire URLs                           |
+| `ONCE_PROXY_PORT`         | `80`                                          | Local Once proxy port                                                                      |
+| `PUBLIC_DIR`              | `./public`                                    | Where `widget.js` and the demo site live                                                   |
+| `DATA_DIR`                | `./data`                                      | Where the bridge persists `state.json` (visitors, conversations, bans)                     |
+
 ## Deployment notes
 
-- **Terminate TLS in front of the bridge.** Serve `widget.js`, `/api/*`, and
-  `/webhook` over HTTPS behind your reverse proxy. For Once, kamal-proxy already
-  fronts containers by hostname; for a plain server use Caddy, nginx, or similar.
+- **Terminate TLS in front of the bridge.** Serve `widget.js`, `/api/*`,
+  `/webhook`, and `/admin/*` over HTTPS behind your reverse proxy. For Once,
+  kamal-proxy fronts containers by hostname; for a plain server use Caddy,
+  nginx, or similar. Set `TRUST_PROXY=1` behind that proxy.
 - **Don't buffer SSE.** The bridge sets `X-Accel-Buffering: no`; if you put
   nginx in front, also disable `proxy_buffering` for `/api/events` so replies
   arrive immediately.
-- **Keep the bot key private.** It lives only in the bridge's `.env`; the
-  widget never sees it.
-- **Protect the webhook.** On a public bridge, set `WEBHOOK_TOKEN` and register
-  the bot's webhook URL with the matching `?token=` value.
-- **Rate limit public endpoints.** `/api/messages` and `/webhook` have no user
-  authentication in this demo; add a proxy rate limit and a message size cap
-  (the bridge rejects messages over 2000 characters) before opening to the
-  public.
+- **Keep secrets on the bridge.** Bot keys, the admin session, and visitor
+  state live in `DATA_DIR/state.json`; the widget never sees them.
+- **Protect the webhook and admin API.** Set `WEBHOOK_TOKEN` and register the
+  bot webhook URLs with the matching `?token=` (the bridge does this itself),
+  and set `ADMIN_TOKEN` before exposing `/admin/*`.
+- **Rate limit public endpoints.** `/api/messages` has no user authentication
+  beyond the visitor token and IP; add a proxy rate limit and consider a length
+  cap (the bridge rejects messages over 2000 characters).
 
 ## Limitations and next steps
 
-This demo maps every visitor to **one bot and one direct room**, with one
-shared message history. That proves the whole loop, but it is not yet a
-multi-visitor inbox:
-
-- **Per-visitor conversations** need the bridge to create a room per visitor
-  (signed in as an operator, since bots can't create rooms) and map a visitor
-  token to that room.
-- **Visitor identity** is anonymous. For logged-in customers (Ghost members,
-  WordPress users), verify a signed token in the widget request and attach a
-  name to the visitor.
-- **Persistence** is a JSON file in `DATA_DIR` capped at the last 200 messages.
-  Use SQLite/Postgres and page history from Campfire's bot API
-  (`GET /rooms/:room_id/:bot_key/messages?after=<id>`) for production.
+- **One agent account.** Visitor DMs open between each visitor bot and the
+  administrator account the bridge signs in as. Multiple human agents answering
+  one inbox would need a routing/assignment design (for example a shared
+  support account or per-agent rooms).
+- **Bots and rooms accumulate.** Each new visitor creates a bot and a direct
+  room. Deactivate old bots in Campfire's **Account → Bots** (their direct
+  rooms stay in the sidebar) or clean up periodically; there is no automatic
+  retention policy yet.
+- **Visitor identity is a browser token + IP.** Clearing `localStorage` starts
+  a new conversation (same IP, new bot/room) unless the IP is banned. Verified
+  identities (Ghost members, WordPress users) would need a signed token checked
+  by the bridge.
+- **Persistence is one JSON file**, capped at the last 200 messages per
+  visitor. Use SQLite/Postgres for serious volume.
 - **Attachments, typing indicators, and presence** are not implemented.
 
 ## Checks
