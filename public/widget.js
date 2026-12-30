@@ -289,6 +289,16 @@
     } catch {
       meta.language = ""
     }
+    try {
+      meta.page = location.href || ""
+    } catch {
+      meta.page = ""
+    }
+    try {
+      meta.referrer = document.referrer || ""
+    } catch {
+      meta.referrer = ""
+    }
     return meta
   }
 
@@ -648,6 +658,5 @@
       })
   })
 
-  emptyState()
   loadHistory()
 })()

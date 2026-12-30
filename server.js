@@ -337,6 +337,44 @@ function cleanLanguage(value) {
   return LANGUAGE_RE.test(raw) ? raw : ""
 }
 
+function cleanUrl(value) {
+  const raw = String(value || "").trim()
+  if (!raw || raw.length > 500) return ""
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== "http:" && url.protocol !== "https:") return ""
+    return url.href
+  } catch {
+    return ""
+  }
+}
+
+function cleanUserAgent(value) {
+  return String(value || "").trim().replace(SPACE_RUN_RE, " ").slice(0, 300)
+}
+
+function describeBrowser(userAgent) {
+  const ua = String(userAgent || "")
+  if (!ua) return "unknown"
+  let browser = ""
+  if (ua.includes("Edg/")) browser = "Edge"
+  else if (ua.includes("OPR/")) browser = "Opera"
+  else if (ua.includes("Chrome/")) browser = "Chrome"
+  else if (ua.includes("Firefox/")) browser = "Firefox"
+  else if (ua.includes("Safari/")) browser = "Safari"
+  else if (ua.includes("curl/")) browser = "curl"
+  let os = ""
+  if (ua.includes("iPhone") || ua.includes("iPad") || ua.includes("iPod")) os = "iOS"
+  else if (ua.includes("Android")) os = "Android"
+  else if (ua.includes("Windows")) os = "Windows"
+  else if (ua.includes("Mac OS X") || ua.includes("Macintosh")) os = "macOS"
+  else if (ua.includes("Linux")) os = "Linux"
+  if (browser && os) return `${browser} on ${os}`
+  if (browser) return browser
+  if (os) return os
+  return ua.slice(0, 120)
+}
+
 function headerLanguage(req) {
   const header = req.headers["accept-language"]
   if (typeof header !== "string") return ""
@@ -361,6 +399,21 @@ function applyVisitorMeta(visitor, req, payload) {
       visitor.language = fallback
       changed = true
     }
+  }
+  const userAgent = cleanUserAgent(req.headers["user-agent"])
+  if (userAgent && visitor.userAgent !== userAgent) {
+    visitor.userAgent = userAgent
+    changed = true
+  }
+  const page = payload && typeof payload.page === "string" ? cleanUrl(payload.page) : ""
+  if (page && visitor.page !== page) {
+    visitor.page = page
+    changed = true
+  }
+  const referrer = payload && typeof payload.referrer === "string" ? cleanUrl(payload.referrer) : ""
+  if (referrer && visitor.referrer !== referrer) {
+    visitor.referrer = referrer
+    changed = true
   }
   return changed
 }
@@ -408,16 +461,32 @@ async function provisionConversation(visitor) {
   return visitor
 }
 
-/** First message in the DM, before the visitor's: agent-only context. */
-async function postContextMessage(visitor) {
-  const lines = [
-    `New chat from: ${visitor.name || "(no name)"}`,
-    `IP: ${visitor.ip}`,
-    `Language: ${visitor.language || "unknown"}`,
-    `Timezone: ${visitor.timezone || "unknown"}`
+function displayUrl(url) {
+  const safe = cleanUrl(url)
+  if (!safe) return "—"
+  const label = safe.length > 80 ? `${safe.slice(0, 79)}…` : safe
+  return `<a href="${escapeHtml(safe)}">${escapeHtml(label)}</a>`
+}
+
+function contextCardHtml(visitor) {
+  const rows = [
+    [ "Chat ID", escapeHtml(chatIdFor(visitor)) ],
+    [ "IP", escapeHtml(visitor.ip) ],
+    [ "Language", escapeHtml(visitor.language || "unknown") ],
+    [ "Timezone", escapeHtml(visitor.timezone || "unknown") ],
+    [ "Browser", escapeHtml(describeBrowser(visitor.userAgent)) ],
+    [ "Landing page", displayUrl(visitor.page) ],
+    [ "Referrer", displayUrl(visitor.referrer) ]
   ]
+  const items = rows.map(([ label, value ]) => `<li><strong>${label}:</strong> ${value}</li>`).join("")
+  const name = escapeHtml(visitor.name || "(no name)")
+  return `<div class="lexxy-content"><h3>New chat from ${name}</h3><ul>${items}</ul></div>`
+}
+
+/** First message in the DM, before the visitor's: agent-only context card. */
+async function postContextMessage(visitor) {
   try {
-    await postToCampfire(visitor, lines.join("\n"))
+    await postToCampfire(visitor, contextCardHtml(visitor), "text/html")
   } catch (err) {
     console.warn(`context message post failed for visitor ${visitor.token.slice(0, 8)}:`, err.message)
   }
@@ -431,10 +500,10 @@ function ensureConversation(visitor) {
   return task
 }
 
-async function postToCampfire(visitor, text) {
+async function postToCampfire(visitor, text, contentType = "text/plain") {
   const res = await campfireRequest(
     `${CAMPFIRE_URL}/rooms/${visitor.roomId}/${visitor.botKey}/messages.json`,
-    { method: "POST", headers: { "content-type": "text/plain" }, body: text }
+    { method: "POST", headers: { "content-type": contentType }, body: text }
   )
   if (res.status !== 201) throw new Error(`campfire bot post failed (${res.status})`)
 }
@@ -787,6 +856,10 @@ async function handleAdmin(req, res, url) {
       ips: Array.isArray(visitor.ips) ? visitor.ips : [ visitor.ip ],
       language: visitor.language || "",
       timezone: visitor.timezone || "",
+      browser: describeBrowser(visitor.userAgent),
+      userAgent: visitor.userAgent || "",
+      page: visitor.page || "",
+      referrer: visitor.referrer || "",
       botId: visitor.botId || null,
       botName: visitor.botName || null,
       roomId: visitor.roomId || null,

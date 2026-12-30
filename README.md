@@ -31,11 +31,24 @@ flowchart LR
   twenty distinct DMs, each labelled `chat-xxxxxxxx`; no visitor name or IP is
   ever used as a Campfire-facing bot name.
 - **Agent-only context card.** Immediately after creating the room, the bot
-  posts a first message before the visitor's own, visible only in that DM:
-  the visitor's chosen name, IP address, browser language, and timezone
-  (`New chat from: … / IP: … / Language: … / Timezone: …`). The bridge does not
-  add this message to the visitor's history, and the widget hides bot-authored
-  messages, so the customer never sees it.
+  posts a first rich-text message before the visitor's own, visible only in
+  that DM: a heading `New chat from <name>` and a bulleted list with Chat ID,
+  IP, Language, Timezone, Browser, Landing page, and Referrer. The bridge does
+  not add this message to the visitor's history, and the widget hides
+  bot-authored messages, so the customer never sees it. The card is posted as
+  HTML through the bot API (Campfire stores and renders it as rich text) with
+  all values escaped and URLs restricted to http/https.
+  @@
+  card. Once set from the widget it is locked. The widget header shows the
+  visitor's chat ID (`Chat ID: chat-xxxxxxxx`) so they can keep it for their
+  records or quote it when picking a conversation back up. The widget sends
+  the browser timezone (`Intl.DateTimeFormat`), language (`navigator.language`),
+  current page URL, and `document.referrer` with the name; `Accept-Language`
+  and `User-Agent` headers are captured server-side (`User-Agent` is described
+  coarsely as browser + OS, with the raw string kept for the admin listing).
+  The bridge records the IP the request came from (and keeps a list of IPs the
+  visitor has used), so a returning visitor keeps the same conversation and a
+  banned IP is still refused even if the visitor clears storage.
 - **Visitor identity.** The browser keeps a random visitor token in
   `localStorage` (`campfire-visitor-token`) and sends it as `X-Visitor-Token`.
   Before a new chat starts, the widget fades in a one-time prompt: "Just one
@@ -166,10 +179,10 @@ npm start
 The bridge listens on `127.0.0.1:4321` (widget, API, SSE, webhook, admin) and
 `127.0.0.1:4322` (demo storefront). Open the demo at `http://localhost:4322/`,
 enter your name, send a message, and check Campfire: a direct message from
-`chat-xxxxxxxx` appears with an agent-only context card (`New chat from: … /
-IP: … / Language: … / Timezone: …`) followed by your message. Reply in that
-room and the answer shows up in the widget live. Health check:
-`GET http://localhost:4321/up`.
+`chat-xxxxxxxx` appears with an agent-only context card (heading + list of
+Chat ID, IP, Language, Timezone, Browser, Landing page, Referrer) followed by
+your message. Reply in that room and the answer shows up in the widget live.
+Health check: `GET http://localhost:4321/up`.
 
 ## 3. Embed the widget on your site
 
@@ -238,9 +251,10 @@ Add the WordPress site's origin (for example `https://www.example.com`) to
 Each visitor's bot is named with a random single-token chat ID
 (`chat-<first 8 token chars>`), and its direct room is labelled with that ID in
 the agent's sidebar; the ID is also shown in the widget header as
-`Chat ID: chat-xxxxxxxx`. The visitor's chosen name, IP, language, and timezone
-are stored server-side and shown only in the first (agent-only) message of
-that DM and in `/admin/visitors` — never in the bot name or a shared room. The
+`Chat ID: chat-xxxxxxxx`. The visitor's chosen name, IP, language, timezone,
+browser, landing page, and referrer are stored server-side and shown only in
+the first (agent-only) message of that DM and in `/admin/visitors` — never in
+the bot name or a shared room. The
 name comes from the widget's one-time pre-chat prompt before a new conversation
 starts (trimmed, control characters stripped, capped at 40 characters); it is
 self-reported, not verified. `POST /api/name` sets it once and answers `409`
@@ -275,7 +289,7 @@ The admin API is available when `ADMIN_TOKEN` is set and uses
 `Authorization: Bearer <ADMIN_TOKEN>`:
 
 ```sh
-# List known visitors (token, chatId, name, ip, ips, language, timezone, bot, room, messages, banned)
+# List known visitors (token, chatId, name, ip, ips, language, timezone, browser, userAgent, page, referrer, bot, room, messages, banned)
 curl -H "Authorization: Bearer $ADMIN_TOKEN" https://chat.example.com/admin/visitors
 
 # Ban an IP
@@ -308,13 +322,15 @@ identifier:
 - **Minimal and internal.** IPs stay in `DATA_DIR/state.json`, are shown only
   in the visitor's agent-only DM context card and the `ADMIN_TOKEN`-protected
   admin API, and are never part of the Campfire bot name, a shared room, or the
-  widget. Timezone and language are low-risk context from the browser; no
-  third-party geolocation service receives visitor IPs (location lookup is not
+  widget. Timezone, language, current page URL, referrer, and User-Agent are
+  low-risk context collected from the browser/request; no third-party
+  geolocation service receives visitor IPs (location lookup is not
   implemented).
 - **Lawful basis and notice.** Support and abuse prevention can rest on
   legitimate interests; say so in your privacy policy: what you collect (name,
-  IP, language/timezone, message content), why (answering support, abuse
-  prevention/banning), how long you keep it, and how to ask for deletion.
+  IP, language/timezone, browser/User-Agent, page URL/referrer, message
+  content), why (answering support, abuse prevention/banning), how long you
+  keep it, and how to ask for deletion.
 - **Retention and access.** `state.json` and Campfire bots/rooms accumulate
   indefinitely right now; clean up old visitors/bots periodically and set a
   retention window for bans (for example review/expire bans after N months).
