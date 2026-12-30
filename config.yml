@@ -1,4 +1,5 @@
-# Customer-facing widget settings. Edit, save, and restart the bridge.
+# Customer-facing widget settings. Edit, save, and restart the bridge, or use
+# the settings page at /admin/settings (saved changes apply immediately).
 # Every value is optional: leave one blank to fall back to the built-in
 # default (or the SUPPORT_EMAIL environment variable for support_email).
 # Inline comments after a value are allowed.
@@ -13,3 +14,15 @@ greeting: Send us a message and we'll get back to you here.
 
 # Shown as a mailto: link in the widget header; blank hides it.
 support_email: ""
+
+# Conversation routing:
+#   direct = each visitor gets a direct room (Ping) with the signed-in admin
+#   rooms  = each visitor gets a closed room shared with support_members
+support_mode: rooms
+
+# Rooms mode only: comma-separated Campfire display names or numeric user ids
+# added to each new visitor room. Blank uses only the signed-in admin.
+support_members: John
+
+# Rooms mode only: milliseconds between polls of active rooms (1000-60000).
+poll_interval_ms: 3000

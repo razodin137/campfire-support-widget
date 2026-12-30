@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Support widget settings</title>
+  <link rel="stylesheet" href="admin-settings.css">
+</head>
+<body>
+  <main>
+    <div class="page-head">
+      <h1>Support widget settings</h1>
+      <p class="lede">Customize the widget copy and support email. Saved changes apply to new widget loads immediately, no restart needed.</p>
+    </div>
+
+    <section class="panel">
+      <form id="settings-form" novalidate>
+        <fieldset>
+          <legend>Widget copy</legend>
+          <div class="field">
+            <label for="setting-title">Header title</label>
+            <input id="setting-title" name="title" type="text" maxlength="60" placeholder="Support">
+          </div>
+          <div class="field">
+            <label for="setting-subtitle">Header subtitle</label>
+            <span class="hint">Shown before a visitor introduces themselves.</span>
+            <input id="setting-subtitle" name="subtitle" type="text" maxlength="120" placeholder="We usually reply in a few minutes">
+          </div>
+          <div class="field">
+            <label for="setting-launcher">Launcher button</label>
+            <input id="setting-launcher" name="launcher" type="text" maxlength="40" placeholder="Chat with us">
+          </div>
+          <div class="field">
+            <label for="setting-greeting">Empty-chat greeting</label>
+            <input id="setting-greeting" name="greeting" type="text" maxlength="200" placeholder="Send us a message and we'll get back to you here.">
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Routing</legend>
+          <div class="field">
+            <label for="setting-mode">Support mode</label>
+            <span class="hint">Direct opens a private Ping with the signed-in administrator. Rooms opens a closed room shared with your support members.</span>
+            <select id="setting-mode" name="support_mode">
+              <option value="direct">Direct (Ping with admin)</option>
+              <option value="rooms">Rooms (shared with team)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="setting-members">Support members</label>
+            <span class="hint">Rooms mode only: comma-separated Campfire display names or numeric ids. Blank adds only the signed-in administrator. Applies to new rooms.</span>
+            <input id="setting-members" name="support_members" type="text" maxlength="500" placeholder="John, Sarah">
+          </div>
+          <div class="field">
+            <label for="setting-poll">Poll interval (milliseconds)</label>
+            <span class="hint">Rooms mode only: how often active chats check Campfire for replies (1000–60000).</span>
+            <input id="setting-poll" name="poll_interval_ms" type="number" min="1000" max="60000" step="500" inputmode="numeric">
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Contact</legend>
+          <div class="field">
+            <label for="setting-email">Support email</label>
+            <span class="hint">Shown as a mailto link in the widget header. Leave blank to hide the link.</span>
+            <input id="setting-email" name="support_email" type="email" maxlength="120" placeholder="support@example.com" spellcheck="false">
+          </div>
+        </fieldset>
+
+        <div class="actions">
+          <button class="primary" id="settings-save" type="submit">Save changes</button>
+        </div>
+        <p class="status" id="settings-status" aria-live="polite"></p>
+      </form>
+    </section>
+  </main>
+
+  <script src="admin-settings.js"></script>
+</body>
+</html>

@@ -30,12 +30,6 @@ const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${+process.env.A
 const WEBHOOK_TOKEN = process.env.WEBHOOK_TOKEN || ""
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ""
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-const SUPPORT_MODE = (process.env.SUPPORT_MODE || "direct").trim().toLowerCase()
-const SUPPORT_MEMBERS = (process.env.SUPPORT_MEMBERS || "")
-  .split(",")
-  .map((entry) => entry.trim())
-  .filter(Boolean)
-const POLL_INTERVAL_MS = Math.max(1000, parseInt(process.env.POLL_INTERVAL_MS || "3000", 10) || 3000)
 const TRUST_PROXY = Math.max(0, parseInt(process.env.TRUST_PROXY || "0", 10) || 0)
 const PROXY_HOST = process.env.ONCE_PROXY_HOST || "once-proxy"
 const PROXY_PORT = +process.env.ONCE_PROXY_PORT || 80
@@ -96,30 +90,31 @@ const CURRENT_USER_LINK = "/users/me/profile"
 const MAX_SYNC_PAGES = 10
 const LINE_BREAK_RE = /\r?\n/
 const YAML_KEY_RE = /^[A-Za-z0-9_-]+$/
+const YAML_ESCAPE_RE = /\\(["\\])/g
+const YAML_TRAILING_NEWLINES_RE = /\n*$/
 
 const FILE_CONFIG = loadConfigFile(CONFIG_FILE)
-const SUPPORT_EMAIL = normalizeEmail(FILE_CONFIG.support_email) || normalizeEmail(process.env.SUPPORT_EMAIL)
+const SUPPORT_EMAIL_FALLBACK = normalizeEmail(process.env.SUPPORT_EMAIL)
 const WIDGET_DEFAULTS = {
   title: "Support",
   subtitle: "We usually reply in a few minutes",
   launcher: "Chat with us",
   greeting: "Send us a message and we'll get back to you here."
 }
-const WIDGET_COPY = {
-  title: cleanConfigText(FILE_CONFIG.title, 60) || WIDGET_DEFAULTS.title,
-  subtitle: cleanConfigText(FILE_CONFIG.subtitle, 120) || WIDGET_DEFAULTS.subtitle,
-  launcher: cleanConfigText(FILE_CONFIG.launcher, 40) || WIDGET_DEFAULTS.launcher,
-  greeting: cleanConfigText(FILE_CONFIG.greeting, 200) || WIDGET_DEFAULTS.greeting
-}
+const SUPPORT_MODE_DEFAULT = "direct"
+const POLL_INTERVAL_DEFAULT = 3000
+const POLL_INTERVAL_MIN = 1000
+const POLL_INTERVAL_MAX = 60000
+const MAX_SUPPORT_MEMBERS = 100
+const SETTINGS = settingsFrom(FILE_CONFIG)
 
 const hasAdminLogin = Boolean(CAMPFIRE_ADMIN_EMAIL && CAMPFIRE_ADMIN_PASSWORD)
 if (!CAMPFIRE_ADMIN_COOKIE && !hasAdminLogin) {
   console.error("campfire-support-widget: set CAMPFIRE_ADMIN_EMAIL and CAMPFIRE_ADMIN_PASSWORD (or CAMPFIRE_ADMIN_COOKIE)")
   process.exit(1)
 }
-if (SUPPORT_MODE !== "direct" && SUPPORT_MODE !== "rooms") {
-  console.error("campfire-support-widget: SUPPORT_MODE must be direct or rooms")
-  process.exit(1)
+if (process.env.SUPPORT_MODE || process.env.SUPPORT_MEMBERS || process.env.POLL_INTERVAL_MS) {
+  console.warn("campfire-support-widget: SUPPORT_MODE/SUPPORT_MEMBERS/POLL_INTERVAL_MS are ignored; set support_mode/support_members/poll_interval_ms in config.yml or /admin/settings")
 }
 
 // --- state: visitors, bans, message history ---------------------------------
@@ -150,6 +145,7 @@ const pollErrors = new Map()
 const avatarCache = new Map()
 const attachmentCache = new Map()
 let polling = false
+let pollTimer = null
 
 function sendToVisitor(token, event, data) {
   const clients = clientsByVisitor.get(token)
@@ -404,17 +400,17 @@ async function campfireUsers() {
   return users
 }
 
-/** Resolve SUPPORT_MEMBERS (Campfire display names or numeric ids) to user
- *  ids. Empty SUPPORT_MEMBERS falls back to the signed-in administrator. */
+/** Resolve support_members (Campfire display names or numeric ids) to user
+ *  ids. An empty list falls back to the signed-in administrator. */
 async function resolveSupportMembers() {
   const users = await campfireUsers()
-  if (!SUPPORT_MEMBERS.length) {
+  if (!SETTINGS.supportMembers.length) {
     const admin = users.find((user) => user.current)
-    if (!admin) throw new Error("could not resolve the signed-in Campfire account for SUPPORT_MEMBERS")
+    if (!admin) throw new Error("could not resolve the signed-in Campfire account for support_members")
     return [ admin.id ]
   }
   const ids = []
-  for (const entry of SUPPORT_MEMBERS) {
+  for (const entry of SETTINGS.supportMembers) {
     let match
     if (DIGITS_RE.test(entry)) {
       match = users.find((user) => String(user.id) === entry)
@@ -443,7 +439,8 @@ function parseConfigValue(raw) {
   for (let index = 0; index < text.length; index++) {
     const char = text[index]
     if (quote) {
-      if (char === quote) quote = ""
+      if (char === "\\" && quote === '"') index += 1
+      else if (char === quote) quote = ""
     } else if (char === '"' || char === "'") {
       quote = char
     } else if (char === "#" && (index === 0 || text[index - 1] === " " || text[index - 1] === "\t")) {
@@ -454,7 +451,8 @@ function parseConfigValue(raw) {
   if (text.length >= 2) {
     const first = text[0]
     const last = text.at(-1)
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) return text.slice(1, -1)
+    if (first === '"' && last === '"') return text.slice(1, -1).replace(YAML_ESCAPE_RE, "$1")
+    if (first === "'" && last === "'") return text.slice(1, -1).replaceAll("''", "'")
   }
   return text
 }
@@ -492,6 +490,94 @@ function cleanConfigText(value, max) {
     })
     .join("")
   return printable.replace(SPACE_RUN_RE, " ").trim().slice(0, max)
+}
+
+function widgetCopyFrom(source) {
+  return {
+    title: cleanConfigText(source.title, 60) || WIDGET_DEFAULTS.title,
+    subtitle: cleanConfigText(source.subtitle, 120) || WIDGET_DEFAULTS.subtitle,
+    launcher: cleanConfigText(source.launcher, 40) || WIDGET_DEFAULTS.launcher,
+    greeting: cleanConfigText(source.greeting, 200) || WIDGET_DEFAULTS.greeting
+  }
+}
+
+function normalizeSupportMode(value) {
+  const mode = String(value || "").trim().toLowerCase()
+  return mode === "direct" || mode === "rooms" ? mode : ""
+}
+
+function parseSupportMembers(value) {
+  const raw = Array.isArray(value) ? value.join(",") : String(value || "")
+  const members = []
+  for (const entry of raw.split(",")) {
+    const member = cleanConfigText(entry, 80)
+    if (member && !members.includes(member)) members.push(member)
+    if (members.length >= MAX_SUPPORT_MEMBERS) break
+  }
+  return members
+}
+
+function normalizePollInterval(value) {
+  const text = String(value ?? "").trim()
+  if (!DIGITS_RE.test(text)) return 0
+  const interval = Number(text)
+  return interval >= POLL_INTERVAL_MIN && interval <= POLL_INTERVAL_MAX ? interval : 0
+}
+
+function settingsFrom(source) {
+  return {
+    widget: widgetCopyFrom(source),
+    supportEmail: normalizeEmail(source.support_email) || SUPPORT_EMAIL_FALLBACK,
+    supportMode: normalizeSupportMode(source.support_mode) || SUPPORT_MODE_DEFAULT,
+    supportMembers: parseSupportMembers(source.support_members),
+    pollIntervalMs: normalizePollInterval(source.poll_interval_ms) || POLL_INTERVAL_DEFAULT
+  }
+}
+
+function settingsPayload() {
+  return {
+    title: SETTINGS.widget.title,
+    subtitle: SETTINGS.widget.subtitle,
+    launcher: SETTINGS.widget.launcher,
+    greeting: SETTINGS.widget.greeting,
+    support_email: SETTINGS.supportEmail,
+    support_mode: SETTINGS.supportMode,
+    support_members: SETTINGS.supportMembers.join(", "),
+    poll_interval_ms: SETTINGS.pollIntervalMs
+  }
+}
+
+function yamlScalar(value) {
+  const text = String(value ?? "")
+  if (!text) return '""'
+  const plain = text === text.trim() && !text.includes("#") && !text.includes(":") && !text.startsWith('"') && !text.startsWith("'")
+  if (plain) return text
+  return `"${text.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`
+}
+
+/** Update managed keys in place, preserving comments and unknown lines. */
+function saveConfigValues(file, updates) {
+  let lines = []
+  try {
+    lines = fs.readFileSync(file, "utf8").split(LINE_BREAK_RE)
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err
+  }
+  const pending = new Map(Object.entries(updates))
+  const output = []
+  for (const line of lines) {
+    const trimmed = line.trim()
+    const colon = trimmed.indexOf(":")
+    const key = colon > 0 && !trimmed.startsWith("#") ? trimmed.slice(0, colon).trim().toLowerCase() : ""
+    if (key && pending.has(key)) {
+      output.push(`${key}: ${yamlScalar(pending.get(key))}`)
+      pending.delete(key)
+    } else {
+      output.push(line)
+    }
+  }
+  for (const [ key, value ] of pending) output.push(`${key}: ${yamlScalar(value)}`)
+  fs.writeFileSync(file, `${output.join("\n").replace(YAML_TRAILING_NEWLINES_RE, "")}\n`)
 }
 
 function cleanName(value) {
@@ -630,7 +716,7 @@ async function renameBot(visitor) {
 /** direct mode opens a Ping between the bot and the signed-in administrator;
  *  rooms mode opens a closed room shared by the bot and every support member. */
 async function createConversationRoom(visitor, bot) {
-  if (SUPPORT_MODE === "rooms") {
+  if (SETTINGS.supportMode === "rooms") {
     const memberIds = await resolveSupportMembers()
     const userIds = [ String(bot.id), ...memberIds.filter((id) => id !== bot.id).map(String) ]
     const res = await adminPost("/rooms/closeds", { "room[name]": chatIdFor(visitor), "user_ids[]": userIds })
@@ -1240,15 +1326,29 @@ async function pullVisitorMessages(visitor) {
 }
 
 function syncVisitor(visitor) {
-  if (SUPPORT_MODE !== "rooms" || !visitor.roomId || !visitor.botKey) return Promise.resolve()
+  if (SETTINGS.supportMode !== "rooms" || !visitor.roomId || !visitor.botKey) return Promise.resolve()
   if (syncing.has(visitor.token)) return syncing.get(visitor.token)
   const task = pullVisitorMessages(visitor).finally(() => syncing.delete(visitor.token))
   syncing.set(visitor.token, task)
   return task
 }
 
+function scheduleRoomPoll() {
+  if (pollTimer) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+  if (SETTINGS.supportMode !== "rooms") return
+  pollTimer = setTimeout(async () => {
+    pollTimer = null
+    await pollActiveVisitors()
+    scheduleRoomPoll()
+  }, SETTINGS.pollIntervalMs)
+  pollTimer.unref?.()
+}
+
 async function pollActiveVisitors() {
-  if (SUPPORT_MODE !== "rooms" || polling) return
+  if (SETTINGS.supportMode !== "rooms" || polling) return
   polling = true
   try {
     const active = Object.values(state.visitors).filter((visitor) => visitor.roomId && visitor.botKey && clientsByVisitor.has(visitor.token))
@@ -1279,6 +1379,81 @@ function adminAuthorized(req, url) {
 
 async function handleAdmin(req, res, url) {
   const { pathname } = url
+
+  if (pathname === "/admin/settings.json" && req.method === "GET") {
+    sendJson(res, 200, { settings: settingsPayload() })
+    return
+  }
+
+  if (pathname === "/admin/settings.json" && req.method === "POST") {
+    const raw = await readBody(req, 8 * 1024)
+    let payload
+    try {
+      payload = JSON.parse(raw)
+    } catch {
+      sendJson(res, 400, { error: "invalid json" })
+      return
+    }
+    if (!payload || typeof payload !== "object") {
+      sendJson(res, 400, { error: "invalid json" })
+      return
+    }
+    const limits = { title: 60, subtitle: 120, launcher: 40, greeting: 200 }
+    const updates = {}
+    for (const [ key, max ] of Object.entries(limits)) {
+      if (typeof payload[key] === "string") updates[key] = cleanConfigText(payload[key], max)
+    }
+    if (typeof payload.support_email === "string") {
+      const rawEmail = payload.support_email.trim()
+      const email = rawEmail ? normalizeEmail(rawEmail) : ""
+      if (rawEmail && !email) {
+        sendJson(res, 422, { error: "Please enter a valid email address." })
+        return
+      }
+      updates.support_email = email
+    }
+    if (typeof payload.support_mode === "string") {
+      const mode = normalizeSupportMode(payload.support_mode)
+      if (!mode) {
+        sendJson(res, 422, { error: "Support mode must be direct or rooms." })
+        return
+      }
+      updates.support_mode = mode
+    }
+    if (typeof payload.support_members === "string") {
+      updates.support_members = parseSupportMembers(payload.support_members).join(", ")
+    }
+    if (payload.poll_interval_ms !== undefined) {
+      const interval = normalizePollInterval(payload.poll_interval_ms)
+      if (!interval) {
+        sendJson(res, 422, { error: `Poll interval must be between ${POLL_INTERVAL_MIN} and ${POLL_INTERVAL_MAX} milliseconds.` })
+        return
+      }
+      updates.poll_interval_ms = String(interval)
+    }
+    if (!Object.keys(updates).length) {
+      sendJson(res, 422, { error: "no settings to update" })
+      return
+    }
+    try {
+      saveConfigValues(CONFIG_FILE, updates)
+    } catch (err) {
+      console.error("campfire-support-widget: settings save failed:", err.message)
+      sendJson(res, 500, { error: "Could not save settings." })
+      return
+    }
+    const fresh = settingsFrom(loadConfigFile(CONFIG_FILE))
+    SETTINGS.widget = fresh.widget
+    SETTINGS.supportEmail = fresh.supportEmail
+    SETTINGS.supportMode = fresh.supportMode
+    SETTINGS.supportMembers = fresh.supportMembers
+    SETTINGS.pollIntervalMs = fresh.pollIntervalMs
+    scheduleRoomPoll()
+    console.log("campfire-support-widget: settings updated")
+    sendJson(res, 200, { settings: settingsPayload() })
+    return
+  }
+
   if (!adminAuthorized(req, url)) {
     sendJson(res, 403, { error: "admin token required" })
     return
@@ -1384,6 +1559,19 @@ const apiServer = http.createServer(async (req, res) => {
       return
     }
 
+    if (pathname === "/admin/settings" && req.method === "GET") {
+      sendFile(res, path.join(PUBLIC_DIR, "admin-settings.html"), "text/html")
+      return
+    }
+    if (pathname === "/admin/admin-settings.css" && req.method === "GET") {
+      sendFile(res, path.join(PUBLIC_DIR, "admin-settings.css"), "text/css")
+      return
+    }
+    if (pathname === "/admin/admin-settings.js" && req.method === "GET") {
+      sendFile(res, path.join(PUBLIC_DIR, "admin-settings.js"), "text/javascript")
+      return
+    }
+
     if (pathname.startsWith("/admin/")) {
       await handleAdmin(req, res, url)
       return
@@ -1401,7 +1589,7 @@ const apiServer = http.createServer(async (req, res) => {
         return
       }
       if (applyVisitorMeta(visitor, req, null)) saveState()
-      if (SUPPORT_MODE === "rooms" && visitor.roomId) {
+      if (SETTINGS.supportMode === "rooms" && visitor.roomId) {
         try {
           await syncVisitor(visitor)
         } catch (err) {
@@ -1412,8 +1600,8 @@ const apiServer = http.createServer(async (req, res) => {
         token: visitor.token,
         chatId: chatIdFor(visitor),
         name: visitor.name || "",
-        supportEmail: SUPPORT_EMAIL,
-        widget: WIDGET_COPY,
+        supportEmail: SETTINGS.supportEmail,
+        widget: SETTINGS.widget,
         messages: visitor.messages
       }, corsHeaders(req))
       return
@@ -1710,12 +1898,10 @@ const siteServer = http.createServer((req, res) => {
 
 apiServer.listen(API_PORT, () => {
   console.log(`campfire-support-widget: api + widget on :${API_PORT}`)
-  console.log(`campfire-support-widget: support mode ${SUPPORT_MODE}`)
+  console.log(`campfire-support-widget: support mode ${SETTINGS.supportMode}`)
 })
 
-if (SUPPORT_MODE === "rooms") {
-  setInterval(pollActiveVisitors, POLL_INTERVAL_MS).unref()
-}
+scheduleRoomPoll()
 
 siteServer.listen(SITE_PORT, () => {
   console.log(`campfire-support-widget: demo site on :${SITE_PORT}`)
