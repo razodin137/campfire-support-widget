@@ -598,6 +598,11 @@ function botNameFor(visitor) {
   return chatIdFor(visitor)
 }
 
+function roomNameFor(visitor) {
+  const name = cleanName(visitor.name)
+  return name ? `${name} · ${chatIdFor(visitor)}` : chatIdFor(visitor)
+}
+
 function cleanTimezone(value) {
   const raw = String(value || "").trim()
   return TIMEZONE_RE.test(raw) ? raw : ""
@@ -719,7 +724,7 @@ async function createConversationRoom(visitor, bot) {
   if (SETTINGS.supportMode === "rooms") {
     const memberIds = await resolveSupportMembers()
     const userIds = [ String(bot.id), ...memberIds.filter((id) => id !== bot.id).map(String) ]
-    const res = await adminPost("/rooms/closeds", { "room[name]": chatIdFor(visitor), "user_ids[]": userIds })
+    const res = await adminPost("/rooms/closeds", { "room[name]": roomNameFor(visitor), "user_ids[]": userIds })
     const match = (res.location || "").match(ROOM_PATH_RE)
     if (res.status !== 302 || !match) throw new Error(`campfire room create failed (${res.status})`)
     return { roomId: Number(match[1]), roomType: "closed" }

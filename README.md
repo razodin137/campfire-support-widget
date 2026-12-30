@@ -30,10 +30,13 @@ flowchart LR
   a random single-token chat ID (`chat-<first 8 token chars>`), and opens a
   room between that bot and support: a direct room (Ping) with the signed-in
   administrator by default, or a closed room with every `support_members` user
-  when `support_mode: rooms`. The message is posted through the bot API, so it
-  appears as that visitor's own message. Twenty visitors means twenty distinct
-  conversations, each labelled `chat-xxxxxxxx`; no visitor name or IP is ever
-  used as a Campfire-facing bot name.
+  when `support_mode: rooms`. A closed room is labelled with the visitor's
+  chosen name and chat ID (`<name> · chat-xxxxxxxx`, or `chat-xxxxxxxx` when
+  no name was given); the bot itself stays `chat-xxxxxxxx` so no visitor name
+  leaks through open rooms or mentions. The message is posted through the bot
+  API, so it appears as that visitor's own message. Twenty visitors means
+  twenty distinct conversations; no visitor name or IP is ever used as a
+  Campfire-facing bot name.
 - **Agent-only context card.** Immediately after creating the room, the bot
   posts a first rich-text message before the visitor's own, visible only in
   that DM: a heading `New chat from <name>` and a bulleted list with Chat ID,
@@ -344,8 +347,11 @@ Each visitor's bot is named with a random single-token chat ID
 the agent's sidebar; the ID is also shown in the widget header as
 `Chat ID: chat-xxxxxxxx`. The visitor's chosen name, optional email, IP,
 language, timezone, browser, landing page, and referrer are stored server-side
-and shown only in the first (agent-only) message of that room and in
-`/admin/visitors` — never in the bot name or a shared room. The name and email
+and shown in the first (agent-only) message of that room and in
+`/admin/visitors` — never in the bot name or an open room. In `rooms` mode the
+visitor's name (not their IP or email) is also used in the closed room's label
+(`<name> · chat-xxxxxxxx`), which only that room's support members can see.
+The name and email
 come from the widget's one-time pre-chat prompt before a new conversation
 starts (name trimmed, control characters stripped, capped at 40 characters;
 email trimmed, capped at 120 characters and validated); both are self-reported,
@@ -443,7 +449,8 @@ visitor's conversation. The widget is identical in both modes.
   room (Ping) with the Campfire administrator the bridge signs in as. Replies
   arrive by bot webhook, so no polling is needed. One human can answer.
 - **`rooms`** — support teams. Each visitor's bot opens a closed room named
-  `chat-xxxxxxxx` containing the bot plus every user in `support_members`
+  `<visitor name> · chat-xxxxxxxx` (or `chat-xxxxxxxx` without a name)
+  containing the bot plus every user in `support_members`
   (comma-separated Campfire display names or numeric user ids; empty falls
   back to the signed-in administrator). Any member sees the conversation and
   answers as themselves; if one agent is busy, another can pick it up. Because
