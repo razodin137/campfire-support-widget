@@ -45,6 +45,11 @@
     }
     .title { font-weight: 600; font-size: 14px; }
     .subtitle { font-size: 11px; opacity: 0.75; margin-top: 2px; }
+    .chat-id {
+      font-size: 10px; opacity: 0.65; margin-top: 2px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      user-select: text; -webkit-user-select: text;
+    }
     .close {
       background: transparent; border: 0; color: #fff; cursor: pointer;
       font-size: 20px; line-height: 1; padding: 2px 6px; opacity: 0.8;
@@ -171,8 +176,13 @@
   const subtitle = document.createElement("div")
   subtitle.className = "subtitle"
   subtitle.textContent = "We usually reply in a few minutes"
+  const chatId = document.createElement("div")
+  chatId.className = "chat-id"
+  chatId.hidden = true
+  chatId.title = "Reference this ID when contacting support"
   headerText.appendChild(title)
   headerText.appendChild(subtitle)
+  headerText.appendChild(chatId)
   const close = document.createElement("button")
   close.className = "close"
   close.type = "button"
@@ -259,6 +269,27 @@
   function setVisitorName(name) {
     visitorName = String(name || "").trim().slice(0, 40)
     subtitle.textContent = visitorName ? `Chatting as ${visitorName}` : "We usually reply in a few minutes"
+  }
+
+  function setChatId(id) {
+    if (!id) return
+    chatId.textContent = `Chat ID: ${id}`
+    chatId.hidden = false
+  }
+
+  function clientMeta() {
+    const meta = {}
+    try {
+      meta.timezone = new Intl.DateTimeFormat().resolvedOptions().timeZone || ""
+    } catch {
+      meta.timezone = ""
+    }
+    try {
+      meta.language = navigator.language || ""
+    } catch {
+      meta.language = ""
+    }
+    return meta
   }
 
   function showIntro() {
@@ -490,6 +521,7 @@
       .then((data) => {
         if (!data) return
         setVisitorToken(data.token)
+        setChatId(data.chatId)
         setVisitorName(data.name || "")
         const messages = data.messages || []
         for (const message of messages) append(message)
@@ -558,7 +590,7 @@
     fetch(`${base}/api/name`, {
       method: "POST",
       headers: apiHeaders({ "content-type": "application/json" }),
-      body: JSON.stringify({ name })
+      body: JSON.stringify({ name, ...clientMeta() })
     })
       .then((res) => {
         if (res.status === 403) {

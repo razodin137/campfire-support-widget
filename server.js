@@ -74,6 +74,8 @@ const AMP_ENTITY_RE = /&amp;/g
 const AGENT_MESSAGE_ID_RE = /^c-\d+$/
 const DIGITS_RE = /^\d+$/
 const AVATAR_PATH_RE = /^\/users\/[^/]+\/avatar$/
+const TIMEZONE_RE = /^[A-Za-z0-9_+\-/]{1,64}$/
+const LANGUAGE_RE = /^[A-Za-z0-9-]{1,32}$/
 const MAX_NAME_LENGTH = 40
 const BOT_EDIT_PAGE_RE = /\/account\/bots\/\d+\/edit/
 
@@ -317,9 +319,50 @@ function cleanName(value) {
   return printable.replace(SPACE_RUN_RE, " ").trim().slice(0, MAX_NAME_LENGTH)
 }
 
+function chatIdFor(visitor) {
+  return `chat-${visitor.token.slice(0, 8)}`
+}
+
 function botNameFor(visitor) {
-  const label = visitor.name || "Visitor"
-  return `${label} · ${visitor.ip} · ${visitor.token.slice(0, 4)}`
+  return chatIdFor(visitor)
+}
+
+function cleanTimezone(value) {
+  const raw = String(value || "").trim()
+  return TIMEZONE_RE.test(raw) ? raw : ""
+}
+
+function cleanLanguage(value) {
+  const raw = String(value || "").trim()
+  return LANGUAGE_RE.test(raw) ? raw : ""
+}
+
+function headerLanguage(req) {
+  const header = req.headers["accept-language"]
+  if (typeof header !== "string") return ""
+  return cleanLanguage(header.split(",")[0].split(";")[0].trim())
+}
+
+function applyVisitorMeta(visitor, req, payload) {
+  let changed = false
+  const timezone = payload && typeof payload.timezone === "string" ? cleanTimezone(payload.timezone) : ""
+  const language = payload && typeof payload.language === "string" ? cleanLanguage(payload.language) : ""
+  if (timezone && visitor.timezone !== timezone) {
+    visitor.timezone = timezone
+    changed = true
+  }
+  if (language && visitor.language !== language) {
+    visitor.language = language
+    changed = true
+  }
+  if (!visitor.language) {
+    const fallback = headerLanguage(req)
+    if (fallback) {
+      visitor.language = fallback
+      changed = true
+    }
+  }
+  return changed
 }
 
 function campfireWebhookUrl() {
@@ -361,7 +404,23 @@ async function provisionConversation(visitor) {
   visitor.roomId = Number(roomMatch[1])
   saveState()
   console.log(`campfire-support-widget: visitor ${visitor.token.slice(0, 8)} from ${visitor.ip} → bot ${bot.id}, room ${visitor.roomId}`)
+  await postContextMessage(visitor)
   return visitor
+}
+
+/** First message in the DM, before the visitor's: agent-only context. */
+async function postContextMessage(visitor) {
+  const lines = [
+    `New chat from: ${visitor.name || "(no name)"}`,
+    `IP: ${visitor.ip}`,
+    `Language: ${visitor.language || "unknown"}`,
+    `Timezone: ${visitor.timezone || "unknown"}`
+  ]
+  try {
+    await postToCampfire(visitor, lines.join("\n"))
+  } catch (err) {
+    console.warn(`context message post failed for visitor ${visitor.token.slice(0, 8)}:`, err.message)
+  }
 }
 
 function ensureConversation(visitor) {
@@ -722,9 +781,12 @@ async function handleAdmin(req, res, url) {
   if (pathname === "/admin/visitors" && req.method === "GET") {
     const visitors = Object.values(state.visitors).map((visitor) => ({
       token: visitor.token,
+      chatId: chatIdFor(visitor),
       name: visitor.name || "",
       ip: visitor.ip,
       ips: Array.isArray(visitor.ips) ? visitor.ips : [ visitor.ip ],
+      language: visitor.language || "",
+      timezone: visitor.timezone || "",
       botId: visitor.botId || null,
       botName: visitor.botName || null,
       roomId: visitor.roomId || null,
@@ -826,7 +888,13 @@ const apiServer = http.createServer(async (req, res) => {
         sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
         return
       }
-      sendJson(res, 200, { token: visitor.token, name: visitor.name || "", messages: visitor.messages }, corsHeaders(req))
+      if (applyVisitorMeta(visitor, req, null)) saveState()
+      sendJson(res, 200, {
+        token: visitor.token,
+        chatId: chatIdFor(visitor),
+        name: visitor.name || "",
+        messages: visitor.messages
+      }, corsHeaders(req))
       return
     }
 
@@ -876,6 +944,7 @@ const apiServer = http.createServer(async (req, res) => {
         sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
         return
       }
+      if (applyVisitorMeta(visitor, req, payload)) saveState()
       if (visitor.name) {
         sendJson(res, 409, { error: "name already set", name: visitor.name }, corsHeaders(req))
         return
@@ -956,6 +1025,7 @@ const apiServer = http.createServer(async (req, res) => {
         sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
         return
       }
+      if (applyVisitorMeta(visitor, req, payload)) saveState()
       if (!visitor.name && !visitor.roomId && typeof payload.name === "string") {
         const name = cleanName(payload.name)
         if (name) {

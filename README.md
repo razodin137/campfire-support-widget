@@ -3,8 +3,9 @@
 An embeddable customer-support chat box for any website, backed by a self-hosted
 [Campfire](https://github.com/basecamp/once-campfire) instance. Visitors get a
 small messenger-style launcher in the corner of your site; each visitor gets
-their own Campfire bot and direct room, named for their IP, so your team can
-tell twenty visitors apart and ban problem addresses from the bridge.
+their own Campfire bot and direct room, named with a random chat ID, so your
+team can tell twenty visitors apart and ban problem addresses from the bridge
+while keeping visitor names and IPs out of the community.
 
 No npm dependencies. Runs on Node 22+ or as a small Docker container, and
 embeds on plain HTML, Ghost CMS, or WordPress with one `<script>` tag.
@@ -14,7 +15,7 @@ embeds on plain HTML, Ghost CMS, or WordPress with one `<script>` tag.
 ```mermaid
 flowchart LR
   W[Widget on your site<br/>widget.js] -->|token, POST /api/messages| B[Bridge<br/>server.js]
-  B -->|creates bot + direct room| C[Campfire<br/>Visitor IP bot ↔ agent]
+  B -->|creates bot + direct room| C[Campfire<br/>chat-xxxxxxxx bot ↔ agent]
   B -->|bot API post| C
   C -->|agent reply| H[Bot webhook<br/>POST /webhook]
   H --> B
@@ -23,21 +24,32 @@ flowchart LR
 ```
 
 - **One conversation per visitor.** On a visitor's first message the bridge
-  signs in to Campfire as your administrator account, creates a bot named
-  `<name or Visitor> · <ip> · <token4>`, and opens a direct room between that
-  bot and the agent. The message is posted through the bot API, so it appears
-  as that visitor's own DM. Twenty visitors means twenty distinct DMs, each
-  labelled with a name (if they typed one) and their IP.
+  signs in to Campfire as your administrator account, creates a bot named with
+  a random single-token chat ID (`chat-<first 8 token chars>`), and opens a
+  direct room between that bot and the agent. The message is posted through
+  the bot API, so it appears as that visitor's own DM. Twenty visitors means
+  twenty distinct DMs, each labelled `chat-xxxxxxxx`; no visitor name or IP is
+  ever used as a Campfire-facing bot name.
+- **Agent-only context card.** Immediately after creating the room, the bot
+  posts a first message before the visitor's own, visible only in that DM:
+  the visitor's chosen name, IP address, browser language, and timezone
+  (`New chat from: … / IP: … / Language: … / Timezone: …`). The bridge does not
+  add this message to the visitor's history, and the widget hides bot-authored
+  messages, so the customer never sees it.
 - **Visitor identity.** The browser keeps a random visitor token in
   `localStorage` (`campfire-visitor-token`) and sends it as `X-Visitor-Token`.
   Before a new chat starts, the widget fades in a one-time prompt: "Just one
   quick question first, could I get your name please so I know who I'm
   addressing?". The name is required for a new conversation, self-reported,
-  saved server-side (`POST /api/name`), and included in the Campfire bot name.
-  Once set from the widget it is locked. The bridge records the IP the request
-  came from (and keeps a list of IPs the visitor has used), so a returning
-  visitor keeps the same conversation and a banned IP is still refused even if
-  the visitor clears storage.
+  saved server-side (`POST /api/name`), and shown to the agent in the context
+  card. Once set from the widget it is locked. The widget header shows the
+  visitor's chat ID (`Chat ID: chat-xxxxxxxx`) so they can keep it for their
+  records or quote it when picking a conversation back up. The widget sends
+  the browser timezone (`Intl.DateTimeFormat`) and language (`navigator.language`)
+  with the name; `Accept-Language` is used as a fallback. The bridge records
+  the IP the request came from (and keeps a list of IPs the visitor has used),
+  so a returning visitor keeps the same conversation and a banned IP is still
+  refused even if the visitor clears storage.
 - **Agent replies.** When the agent replies in the visitor's direct room,
   Campfire POSTs the message to that bot's webhook (the bridge). The bridge
   routes it to that visitor's open widgets over SSE. In direct rooms every
@@ -153,8 +165,9 @@ npm start
 
 The bridge listens on `127.0.0.1:4321` (widget, API, SSE, webhook, admin) and
 `127.0.0.1:4322` (demo storefront). Open the demo at `http://localhost:4322/`,
-send a message, and check Campfire: a direct message from
-`<name or Visitor> · <your-ip> · <id>` appears with your message. Reply in that
+enter your name, send a message, and check Campfire: a direct message from
+`chat-xxxxxxxx` appears with an agent-only context card (`New chat from: … /
+IP: … / Language: … / Timezone: …`) followed by your message. Reply in that
 room and the answer shows up in the widget live. Health check:
 `GET http://localhost:4321/up`.
 
@@ -222,24 +235,28 @@ Add the WordPress site's origin (for example `https://www.example.com`) to
 
 ## Distinguishing visitors and banning IPs
 
-Each visitor's bot is named `<name or Visitor> · <ip> · <first 4 token chars>`,
-and its direct room is labelled with that name in the agent's sidebar. The name
-comes from the widget's one-time pre-chat prompt before a new conversation
+Each visitor's bot is named with a random single-token chat ID
+(`chat-<first 8 token chars>`), and its direct room is labelled with that ID in
+the agent's sidebar; the ID is also shown in the widget header as
+`Chat ID: chat-xxxxxxxx`. The visitor's chosen name, IP, language, and timezone
+are stored server-side and shown only in the first (agent-only) message of
+that DM and in `/admin/visitors` — never in the bot name or a shared room. The
+name comes from the widget's one-time pre-chat prompt before a new conversation
 starts (trimmed, control characters stripped, capped at 40 characters); it is
 self-reported, not verified. `POST /api/name` sets it once and answers `409`
-afterwards; visitors created before the prompt who already have messages stay
-anonymous with `Visitor · <ip> · <token4>` labels unless set once through the
-API (which renames their bot while preserving its webhook). The IP comes from
-the socket address by default. Behind a reverse proxy (Once's proxy, nginx,
-Caddy, a load balancer), set `TRUST_PROXY` to the number of proxies in front of
-the bridge — typically `1` — so the client IP is read from the rightmost entry
-of `X-Forwarded-For`. Never trust `X-Forwarded-For` when clients can reach the
-bridge directly; leave `TRUST_PROXY=0` in that case.
+afterwards. Visitors created before this scheme keep their old labels; setting
+a name once through the API renames them to `chat-<token8>` while preserving
+the webhook. The IP comes from the socket address by default. Behind a reverse
+proxy (Once's proxy, nginx, Caddy, a load balancer), set `TRUST_PROXY` to the
+number of proxies in front of the bridge — typically `1` — so the client IP is
+read from the rightmost entry of `X-Forwarded-For`. Never trust
+`X-Forwarded-For` when clients can reach the bridge directly; leave
+`TRUST_PROXY=0` in that case.
 
 Campfire abbreviates each Ping row in the sidebar to the first word of the bot
-name, so `Ada Lovelace · 203.0.113.7 · 9b67` shows as `Ada`. Campfire also
+name; a single-token `chat-xxxxxxxx` name displays as itself. Campfire also
 caches each Ping row by membership and only broadcasts a replacement when a
-direct room is created or involvement changes, so a rename leaves open
+direct room is created or involvement changes, so a user rename leaves open
 sidebars showing the old name until they reload. The included Campfire
 initializer fixes that: when a user's name changes it touches the direct-room
 memberships and broadcasts a replacement row to each member's sidebar. Install
@@ -258,7 +275,7 @@ The admin API is available when `ADMIN_TOKEN` is set and uses
 `Authorization: Bearer <ADMIN_TOKEN>`:
 
 ```sh
-# List known visitors (token, ip, ips, bot, room, message count, banned)
+# List known visitors (token, chatId, name, ip, ips, language, timezone, bot, room, messages, banned)
 curl -H "Authorization: Bearer $ADMIN_TOKEN" https://chat.example.com/admin/visitors
 
 # Ban an IP
@@ -281,6 +298,34 @@ restores access.
 IP bans are blunt: visitors behind the same office or carrier NAT share an
 address, and a determined visitor can switch to a VPN. Use them for obvious
 spam, not as the only defense; rate-limit at your reverse proxy too.
+
+### IP addresses and privacy
+
+An IP address is personal data under GDPR/UK GDPR even without a name; this
+setup keeps the risk small by design, but treat it as real data, not a free
+identifier:
+
+- **Minimal and internal.** IPs stay in `DATA_DIR/state.json`, are shown only
+  in the visitor's agent-only DM context card and the `ADMIN_TOKEN`-protected
+  admin API, and are never part of the Campfire bot name, a shared room, or the
+  widget. Timezone and language are low-risk context from the browser; no
+  third-party geolocation service receives visitor IPs (location lookup is not
+  implemented).
+- **Lawful basis and notice.** Support and abuse prevention can rest on
+  legitimate interests; say so in your privacy policy: what you collect (name,
+  IP, language/timezone, message content), why (answering support, abuse
+  prevention/banning), how long you keep it, and how to ask for deletion.
+- **Retention and access.** `state.json` and Campfire bots/rooms accumulate
+  indefinitely right now; clean up old visitors/bots periodically and set a
+  retention window for bans (for example review/expire bans after N months).
+  The `ADMIN_TOKEN` and Campfire admin credentials should be restricted to
+  staff.
+- **Banning.** Blocking abuse by IP is a security measure, but shared NAT and
+  VPNs mean false positives are possible; keep a reason/date on each ban and a
+  way to unban.
+- **Visitor token.** The `localStorage` visitor token is session-necessary for
+  the chat and not an advertising/tracking cookie; don't add fingerprinting or
+  analytics IDs to the widget without updating the notice.
 
 ## Configuration
 
@@ -332,14 +377,21 @@ spam, not as the only defense; rate-limit at your reverse proxy too.
   one inbox would need a routing/assignment design (for example a shared
   support account or per-agent rooms).
 - **Bots and rooms accumulate.** Each new visitor creates a bot and a direct
-  room. Deactivate old bots in Campfire's **Account → Bots** (their direct
-  rooms stay in the sidebar) or clean up periodically; there is no automatic
-  retention policy yet.
+  room; bots are named `chat-<token8>` so they are safe to display. Deactivate
+  old bots in Campfire's **Account → Bots** (their direct rooms stay in the
+  sidebar) or clean up periodically; there is no automatic retention policy
+  yet. Bots still join Campfire's open rooms (`grant_membership_to_open_rooms`)
+  and appear in account-wide Ping/mention autocomplete, so keep the support
+  instance separate from community spaces (or patch Campfire as discussed) to
+  stop random `chat-…` bots showing up in All Talk.
+- **Older bots keep old names.** Visitor bots created before the chat-ID scheme
+  still have name/IP labels until renamed or removed.
 - **Visitor identity is a browser token + IP + self-reported name.** The name is
   whatever the visitor typed once at the start of the chat, so treat it as a
-  label, not proof; clearing `localStorage` starts a new conversation (same IP,
-  new bot/room) unless the IP is banned. Verified identities (Ghost members,
-  WordPress users) would need a signed token checked by the bridge.
+  label, not proof; the chat ID in the widget header is the stable reference
+  for that conversation, while clearing `localStorage` starts a new one (same
+  IP, new bot/room) unless the IP is banned. Verified identities (Ghost
+  members, WordPress users) would need a signed token checked by the bridge.
 - **Persistence is one JSON file**, capped at the last 200 messages per
   visitor. Use SQLite/Postgres for serious volume.
 - **Visitor uploads, typing indicators, and presence** are not implemented;
