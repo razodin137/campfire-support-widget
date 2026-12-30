@@ -338,20 +338,6 @@ async function renameBot(visitor) {
   saveState()
 }
 
-async function applyVisitorName(visitor, rawName) {
-  const name = cleanName(rawName)
-  if (name === (visitor.name || "")) return
-  visitor.name = name
-  saveState()
-  if (visitor.botId && visitor.botKey) {
-    try {
-      await renameBot(visitor)
-    } catch (err) {
-      console.warn(`bot rename failed for visitor ${visitor.token.slice(0, 8)}:`, err.message)
-    }
-  }
-}
-
 async function provisionConversation(visitor) {
   const botName = botNameFor(visitor)
   let bot = await findBot(botName)
@@ -747,6 +733,52 @@ const apiServer = http.createServer(async (req, res) => {
       return
     }
 
+    if (pathname === "/api/name" && req.method === "POST") {
+      const ip = clientIp(req)
+      if (isBannedIp(ip)) {
+        sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
+        return
+      }
+      const raw = await readBody(req, 8 * 1024)
+      let payload
+      try {
+        payload = JSON.parse(raw)
+      } catch {
+        sendJson(res, 400, { error: "invalid json" }, corsHeaders(req))
+        return
+      }
+      const visitor = getVisitor(visitorToken(req, url))
+      if (!visitor) {
+        sendJson(res, 404, { error: "visitor not found" }, corsHeaders(req))
+        return
+      }
+      touchVisitor(visitor, ip)
+      if (isVisitorBanned(visitor)) {
+        sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
+        return
+      }
+      if (visitor.name) {
+        sendJson(res, 409, { error: "name already set", name: visitor.name }, corsHeaders(req))
+        return
+      }
+      const name = cleanName(payload.name)
+      if (!name) {
+        sendJson(res, 422, { error: "name required" }, corsHeaders(req))
+        return
+      }
+      visitor.name = name
+      saveState()
+      if (visitor.botId && visitor.botKey) {
+        try {
+          await renameBot(visitor)
+        } catch (err) {
+          console.warn(`bot rename failed for visitor ${visitor.token.slice(0, 8)}:`, err.message)
+        }
+      }
+      sendJson(res, 200, { name: visitor.name }, corsHeaders(req))
+      return
+    }
+
     if (pathname === "/api/events" && req.method === "GET") {
       const ip = clientIp(req)
       const visitor = getVisitor(visitorToken(req, url))
@@ -805,7 +837,13 @@ const apiServer = http.createServer(async (req, res) => {
         sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
         return
       }
-      if (typeof payload.name === "string") await applyVisitorName(visitor, payload.name)
+      if (!visitor.name && !visitor.roomId && typeof payload.name === "string") {
+        const name = cleanName(payload.name)
+        if (name) {
+          visitor.name = name
+          saveState()
+        }
+      }
       await ensureConversation(visitor)
       await postToCampfire(visitor, text)
       const message = {

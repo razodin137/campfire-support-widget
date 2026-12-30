@@ -30,12 +30,14 @@ flowchart LR
   labelled with a name (if they typed one) and their IP.
 - **Visitor identity.** The browser keeps a random visitor token in
   `localStorage` (`campfire-visitor-token`) and sends it as `X-Visitor-Token`.
-  The widget also has an optional "Your name" field (`campfire-visitor-name`);
-  the name is self-reported, stored on the visitor, and included in the
-  Campfire bot name. Changing it renames the bot in Campfire. The bridge
-  records the IP the request came from (and keeps a list of IPs the visitor has
-  used), so a returning visitor keeps the same conversation and a banned IP is
-  still refused even if the visitor clears storage.
+  Before a new chat starts, the widget fades in a one-time prompt: "Just one
+  quick question first, could I get your name please so I know who I'm
+  addressing?". The name is required for a new conversation, self-reported,
+  saved server-side (`POST /api/name`), and included in the Campfire bot name.
+  Once set from the widget it is locked. The bridge records the IP the request
+  came from (and keeps a list of IPs the visitor has used), so a returning
+  visitor keeps the same conversation and a banned IP is still refused even if
+  the visitor clears storage.
 - **Agent replies.** When the agent replies in the visitor's direct room,
   Campfire POSTs the message to that bot's webhook (the bridge). The bridge
   routes it to that visitor's open widgets over SSE. In direct rooms every
@@ -206,14 +208,17 @@ Add the WordPress site's origin (for example `https://www.example.com`) to
 
 Each visitor's bot is named `<name or Visitor> · <ip> · <first 4 token chars>`,
 and its direct room is labelled with that name in the agent's sidebar. The name
-comes from the optional "Your name" field in the widget (trimmed, control
-characters stripped, capped at 40 characters); it is self-reported, not
-verified. Without a name the label is `Visitor · <ip> · <token4>`. The IP comes
-from the socket address by default. Behind a reverse proxy (Once's proxy,
-nginx, Caddy, a load balancer), set `TRUST_PROXY` to the number of proxies in
-front of the bridge — typically `1` — so the client IP is read from the
-rightmost entry of `X-Forwarded-For`. Never trust `X-Forwarded-For` when
-clients can reach the bridge directly; leave `TRUST_PROXY=0` in that case.
+comes from the widget's one-time pre-chat prompt before a new conversation
+starts (trimmed, control characters stripped, capped at 40 characters); it is
+self-reported, not verified. `POST /api/name` sets it once and answers `409`
+afterwards; visitors created before the prompt who already have messages stay
+anonymous with `Visitor · <ip> · <token4>` labels unless set once through the
+API (which renames their bot while preserving its webhook). The IP comes from
+the socket address by default. Behind a reverse proxy (Once's proxy, nginx,
+Caddy, a load balancer), set `TRUST_PROXY` to the number of proxies in front of
+the bridge — typically `1` — so the client IP is read from the rightmost entry
+of `X-Forwarded-For`. Never trust `X-Forwarded-For` when clients can reach the
+bridge directly; leave `TRUST_PROXY=0` in that case.
 
 Campfire abbreviates each Ping row in the sidebar to the first word of the bot
 name, so `Ada Lovelace · 203.0.113.7 · 9b67` shows as `Ada`. Campfire also
@@ -314,10 +319,10 @@ spam, not as the only defense; rate-limit at your reverse proxy too.
   rooms stay in the sidebar) or clean up periodically; there is no automatic
   retention policy yet.
 - **Visitor identity is a browser token + IP + self-reported name.** The name is
-  whatever the visitor typed, so treat it as a label, not proof; clearing
-  `localStorage` starts a new conversation (same IP, new bot/room) unless the IP
-  is banned. Verified identities (Ghost members, WordPress users) would need a
-  signed token checked by the bridge.
+  whatever the visitor typed once at the start of the chat, so treat it as a
+  label, not proof; clearing `localStorage` starts a new conversation (same IP,
+  new bot/room) unless the IP is banned. Verified identities (Ghost members,
+  WordPress users) would need a signed token checked by the bridge.
 - **Persistence is one JSON file**, capped at the last 200 messages per
   visitor. Use SQLite/Postgres for serious volume.
 - **Visitor uploads, typing indicators, and presence** are not implemented;

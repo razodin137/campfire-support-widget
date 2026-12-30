@@ -13,6 +13,7 @@
   style.textContent = `
     :host { all: initial; }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     .launcher {
       position: fixed; right: 20px; bottom: 20px; z-index: 2147483000;
       display: flex; align-items: center; gap: 8px;
@@ -49,14 +50,33 @@
       font-size: 20px; line-height: 1; padding: 2px 6px; opacity: 0.8;
     }
     .close:hover { opacity: 1; }
-    .identity { padding: 8px 10px 0; background: #fff; }
-    .name-input {
-      width: 100%; height: 30px; padding: 0 10px;
-      border: 1px solid #e5e7eb; border-radius: 8px;
-      background: #fff; color: inherit; outline: none;
-      font: 12px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+    .intro {
+      flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 14px;
+      padding: 24px 18px; background: #f9fafb;
+      animation: intro-in 0.35s ease both;
     }
-    .name-input:focus { border-color: #9ca3af; }
+    .intro-text { margin: 0; font-size: 14px; line-height: 1.5; color: #111827; }
+    .name-form { display: flex; flex-direction: column; gap: 8px; }
+    .name-input {
+      height: 38px; padding: 0 12px;
+      border: 1px solid #d1d5db; border-radius: 10px;
+      background: #fff; color: inherit; outline: none; font: inherit;
+    }
+    .name-input:focus { border-color: #6b7280; }
+    .name-form button {
+      height: 38px; border: 0; border-radius: 10px;
+      background: #1f2937; color: #fff; cursor: pointer; font: 600 13px/1 inherit;
+    }
+    .name-form button:disabled { opacity: 0.5; cursor: default; }
+    .intro-status { font-size: 12px; color: #6b7280; min-height: 0; }
+    .intro-status.error { color: #e11d48; }
+    @keyframes intro-in {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .intro { animation: none; }
+    }
     .log {
       flex: 1; overflow-y: auto; padding: 14px;
       display: flex; flex-direction: column; gap: 8px; background: #f9fafb;
@@ -134,18 +154,34 @@
   header.appendChild(close)
   panel.appendChild(header)
 
-  const identity = document.createElement("div")
-  identity.className = "identity"
+  const intro = document.createElement("section")
+  intro.className = "intro"
+  intro.hidden = true
+  intro.setAttribute("aria-label", "Introduce yourself")
+  const introText = document.createElement("p")
+  introText.className = "intro-text"
+  introText.textContent = "Just one quick question first, could I get your name please so I know who I'm addressing?"
+  const nameForm = document.createElement("form")
+  nameForm.className = "name-form"
   const nameInput = document.createElement("input")
   nameInput.className = "name-input"
   nameInput.type = "text"
   nameInput.name = "visitor-name"
-  nameInput.placeholder = "Your name (optional)"
+  nameInput.placeholder = "Your name"
   nameInput.autocomplete = "name"
   nameInput.maxLength = 40
   nameInput.setAttribute("aria-label", "Your name")
-  identity.appendChild(nameInput)
-  panel.appendChild(identity)
+  const nameSubmit = document.createElement("button")
+  nameSubmit.type = "submit"
+  nameSubmit.textContent = "Start chat"
+  nameForm.appendChild(nameInput)
+  nameForm.appendChild(nameSubmit)
+  const introStatus = document.createElement("div")
+  introStatus.className = "intro-status"
+  intro.appendChild(introText)
+  intro.appendChild(nameForm)
+  intro.appendChild(introStatus)
+  panel.appendChild(intro)
 
   const log = document.createElement("div")
   log.className = "log"
@@ -173,6 +209,10 @@
   panel.appendChild(form)
   shadow.appendChild(panel)
 
+  log.hidden = true
+  status.hidden = true
+  form.hidden = true
+
   const rendered = new Set()
   let open = false
   let unread = 0
@@ -180,34 +220,35 @@
   let banned = false
   let visitorToken = ""
   let visitorName = ""
+  let chatReady = false
+  let nameSubmitting = false
   try {
     visitorToken = localStorage.getItem("campfire-visitor-token") || ""
-    visitorName = localStorage.getItem("campfire-visitor-name") || ""
   } catch {
     visitorToken = ""
-    visitorName = ""
   }
-  nameInput.value = visitorName
 
   function setVisitorName(name) {
-    const cleaned = String(name || "").trim().slice(0, 40)
-    visitorName = cleaned
-    if (nameInput.value !== cleaned) nameInput.value = cleaned
-    try {
-      localStorage.setItem("campfire-visitor-name", cleaned)
-    } catch {
-      /* storage unavailable — keep the in-memory name */
-    }
+    visitorName = String(name || "").trim().slice(0, 40)
+    subtitle.textContent = visitorName ? `Chatting as ${visitorName}` : "We usually reply in a few minutes"
   }
 
-  nameInput.addEventListener("input", () => {
-    visitorName = nameInput.value.trim().slice(0, 40)
-    try {
-      localStorage.setItem("campfire-visitor-name", visitorName)
-    } catch {
-      /* storage unavailable — keep the in-memory name */
-    }
-  })
+  function showIntro() {
+    chatReady = false
+    intro.hidden = false
+    log.hidden = true
+    status.hidden = true
+    form.hidden = true
+    if (open) nameInput.focus()
+  }
+
+  function showChat() {
+    chatReady = true
+    intro.hidden = true
+    log.hidden = false
+    status.hidden = false
+    form.hidden = false
+  }
 
   function setVisitorToken(token) {
     if (!token || token === visitorToken) return
@@ -234,6 +275,8 @@
     banned = true
     input.disabled = true
     send.disabled = true
+    nameInput.disabled = true
+    nameSubmit.disabled = true
     setStatus("Chat is unavailable from this network.", true)
   }
 
@@ -326,6 +369,7 @@
     fetch(`${base}/api/messages`, { headers: apiHeaders({ accept: "application/json" }) })
       .then((res) => {
         if (res.status === 403) {
+          showChat()
           markBanned()
           return null
         }
@@ -334,12 +378,16 @@
       .then((data) => {
         if (!data) return
         setVisitorToken(data.token)
-        if (data.name) setVisitorName(data.name)
-        for (const message of data.messages || []) append(message)
-        if (!log.children.length) emptyState()
+        setVisitorName(data.name || "")
+        const messages = data.messages || []
+        for (const message of messages) append(message)
+        if (!messages.length) emptyState()
+        if (!visitorName && !messages.length) showIntro()
+        else showChat()
         connectEvents()
       })
       .catch(() => {
+        showChat()
         if (!log.children.length) emptyState()
         setStatus("Could not load history", true)
         connectEvents()
@@ -373,25 +421,69 @@
     if (open) {
       setUnread(0)
       scrollToBottom()
-      input.focus()
+      if (chatReady) input.focus()
+      else if (!intro.hidden) nameInput.focus()
     }
   }
 
   launcher.addEventListener("click", () => toggle(!open))
   close.addEventListener("click", () => toggle(false))
 
+  nameForm.addEventListener("submit", (event) => {
+    event.preventDefault()
+    if (banned || nameSubmitting) return
+    const name = nameInput.value.trim()
+    if (!name) {
+      introStatus.textContent = "Please enter your name to start the chat."
+      introStatus.className = "intro-status error"
+      nameInput.focus()
+      return
+    }
+    nameSubmitting = true
+    nameSubmit.disabled = true
+    introStatus.textContent = ""
+    introStatus.className = "intro-status"
+    fetch(`${base}/api/name`, {
+      method: "POST",
+      headers: apiHeaders({ "content-type": "application/json" }),
+      body: JSON.stringify({ name })
+    })
+      .then((res) => {
+        if (res.status === 403) {
+          showChat()
+          markBanned()
+          return Promise.reject(new Error("Chat is unavailable from this network."))
+        }
+        if (res.status === 409) return res.json().then((err) => ({ name: err.name || name }))
+        return res.ok ? res.json() : res.json().then((err) => Promise.reject(new Error(err.error || `HTTP ${res.status}`)))
+      })
+      .then((data) => {
+        setVisitorName(data.name || name)
+        showChat()
+        input.focus()
+        scrollToBottom()
+      })
+      .catch((err) => {
+        introStatus.textContent = err.message || "Could not save your name — try again."
+        introStatus.className = "intro-status error"
+      })
+      .finally(() => {
+        nameSubmitting = false
+        if (!banned) nameSubmit.disabled = false
+      })
+  })
+
   form.addEventListener("submit", (event) => {
     event.preventDefault()
-    if (banned) return
+    if (banned || !chatReady) return
     const text = input.value.trim()
     if (!text) return
     send.disabled = true
     setStatus("Sending…")
-    setVisitorName(nameInput.value)
     fetch(`${base}/api/messages`, {
       method: "POST",
       headers: apiHeaders({ "content-type": "application/json" }),
-      body: JSON.stringify({ body: text, name: visitorName })
+      body: JSON.stringify({ body: text })
     })
       .then((res) => {
         if (res.status === 403) {
