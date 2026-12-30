@@ -56,8 +56,9 @@ flowchart LR
   addressing?". The name is required for a new conversation, self-reported,
   saved server-side (`POST /api/name`), and shown to the agent in the context
   card. Once set from the widget it is locked. The widget header shows the
-  visitor's chat ID (`Chat ID: chat-xxxxxxxx`) so they can keep it for their
-  records or quote it when picking a conversation back up. The widget sends
+  visitor's chat ID (`Chat ID: chat-xxxxxxxx`) and, when `SUPPORT_EMAIL` is
+  configured, a support email link next to "Support" so they can keep the ID
+  or contact support outside the chat. The widget sends
   the browser timezone (`Intl.DateTimeFormat`) and language (`navigator.language`)
   with the name; `Accept-Language` is used as a fallback. The bridge records
   the IP the request came from (and keeps a list of IPs the visitor has used),
@@ -357,6 +358,7 @@ identifier:
 | `PUBLIC_URL`              | `http://localhost:<API_PORT>`                 | Base URL Campfire uses to reach `/webhook`; also used in bot webhook URLs                  |
 | `WEBHOOK_TOKEN`           | unset                                         | When set, `POST /webhook` requires `?token=<same value>`                                   |
 | `ADMIN_TOKEN`             | unset                                         | Bearer token for `/admin/bans` and `/admin/visitors`; unset disables the admin API         |
+| `SUPPORT_EMAIL`           | unset                                         | Optional support email shown as a `mailto:` link in the widget header (hidden when empty)  |
 | `TRUST_PROXY`             | `0`                                           | Number of trusted reverse proxies; `1` reads the client IP from `X-Forwarded-For`          |
 | `API_PORT`                | `4321`                                        | Bridge port: widget, API, SSE, webhook, admin                                              |
 | `SITE_PORT`               | `4322`                                        | Demo storefront port (ignore in production)                                                |

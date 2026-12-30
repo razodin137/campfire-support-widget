@@ -40,11 +40,23 @@
     }
     .panel[hidden] { display: none; }
     .header {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 12px 14px; background: #1f2937; color: #fff;
+      display: flex; flex-direction: column; gap: 1px;
+      padding: 10px 14px 12px; background: #1f2937; color: #fff;
     }
-    .title { font-weight: 600; font-size: 14px; }
-    .subtitle { font-size: 11px; opacity: 0.75; margin-top: 2px; }
+    .header-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0;
+    }
+    .title { font-weight: 600; font-size: 14px; flex: 0 0 auto; }
+    .header-email {
+      font-size: 11px; color: #d1d5db; text-decoration: underline;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      max-width: 65%; min-width: 0;
+    }
+    .header-email:hover { color: #fff; }
+    .subtitle {
+      font-size: 11px; opacity: 0.75; min-width: 0;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
     .chat-id {
       font-size: 10px; opacity: 0.65; margin-top: 2px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -52,7 +64,8 @@
     }
     .close {
       background: transparent; border: 0; color: #fff; cursor: pointer;
-      font-size: 20px; line-height: 1; padding: 2px 6px; opacity: 0.8;
+      font-size: 20px; line-height: 1; padding: 0 4px; opacity: 0.8; flex: 0 0 auto;
+      margin: -3px 0;
     }
     .close:hover { opacity: 1; }
     .intro {
@@ -169,27 +182,38 @@
 
   const header = document.createElement("div")
   header.className = "header"
-  const headerText = document.createElement("div")
+
+  const headerTop = document.createElement("div")
+  headerTop.className = "header-row"
   const title = document.createElement("div")
   title.className = "title"
   title.textContent = "Support"
+  const headerEmail = document.createElement("a")
+  headerEmail.className = "header-email"
+  headerEmail.hidden = true
+  headerTop.appendChild(title)
+  headerTop.appendChild(headerEmail)
+
+  const headerSecond = document.createElement("div")
+  headerSecond.className = "header-row"
   const subtitle = document.createElement("div")
   subtitle.className = "subtitle"
   subtitle.textContent = "We usually reply in a few minutes"
-  const chatId = document.createElement("div")
-  chatId.className = "chat-id"
-  chatId.hidden = true
-  chatId.title = "Reference this ID when contacting support"
-  headerText.appendChild(title)
-  headerText.appendChild(subtitle)
-  headerText.appendChild(chatId)
   const close = document.createElement("button")
   close.className = "close"
   close.type = "button"
   close.setAttribute("aria-label", "Close chat")
   close.textContent = "×"
-  header.appendChild(headerText)
-  header.appendChild(close)
+  headerSecond.appendChild(subtitle)
+  headerSecond.appendChild(close)
+
+  const chatId = document.createElement("div")
+  chatId.className = "chat-id"
+  chatId.hidden = true
+  chatId.title = "Reference this ID when contacting support"
+  header.appendChild(headerTop)
+  header.appendChild(headerSecond)
+  header.appendChild(chatId)
   panel.appendChild(header)
 
   const intro = document.createElement("section")
@@ -275,6 +299,13 @@
     if (!id) return
     chatId.textContent = `Chat ID: ${id}`
     chatId.hidden = false
+  }
+
+  function setSupportEmail(email) {
+    if (!email) return
+    headerEmail.textContent = email
+    headerEmail.href = `mailto:${email}`
+    headerEmail.hidden = false
   }
 
   function clientMeta() {
@@ -542,6 +573,7 @@
         if (!data) return
         setVisitorToken(data.token)
         setChatId(data.chatId)
+        setSupportEmail(data.supportEmail)
         setVisitorName(data.name || "")
         const messages = data.messages || []
         for (const message of messages) append(message)

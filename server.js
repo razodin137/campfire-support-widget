@@ -29,6 +29,8 @@ const CAMPFIRE_ADMIN_COOKIE = process.env.CAMPFIRE_ADMIN_COOKIE || ""
 const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${+process.env.API_PORT || 4321}`).replace(/\/+$/, "")
 const WEBHOOK_TOKEN = process.env.WEBHOOK_TOKEN || ""
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ""
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const SUPPORT_EMAIL = normalizeEmail(process.env.SUPPORT_EMAIL)
 const TRUST_PROXY = Math.max(0, parseInt(process.env.TRUST_PROXY || "0", 10) || 0)
 const PROXY_HOST = process.env.ONCE_PROXY_HOST || "once-proxy"
 const PROXY_PORT = +process.env.ONCE_PROXY_PORT || 80
@@ -336,6 +338,11 @@ function cleanTimezone(value) {
 function cleanLanguage(value) {
   const raw = String(value || "").trim()
   return LANGUAGE_RE.test(raw) ? raw : ""
+}
+
+function normalizeEmail(value) {
+  const raw = String(value || "").trim()
+  return raw.length <= 120 && EMAIL_RE.test(raw) ? raw : ""
 }
 
 function cleanUrl(value) {
@@ -1044,6 +1051,7 @@ const apiServer = http.createServer(async (req, res) => {
         token: visitor.token,
         chatId: chatIdFor(visitor),
         name: visitor.name || "",
+        supportEmail: SUPPORT_EMAIL,
         messages: visitor.messages
       }, corsHeaders(req))
       return
@@ -1212,7 +1220,7 @@ const apiServer = http.createServer(async (req, res) => {
       } catch (err) {
         console.error(`campfire-support-widget: send failed for ${chatIdFor(visitor)}:`, err.message)
         sendJson(res, 502, {
-          error: `We couldn't send your message just now. Please try again — if it keeps happening, mention Chat ID ${chatIdFor(visitor)} so we can look into it.`
+          error: `We couldn't get your message just now. Try again real quick - But if it keeps happening, email support with your current Chat ID: (${chatIdFor(visitor)}) so we can look into it further. Thanks.`
         }, corsHeaders(req))
         return
       }
