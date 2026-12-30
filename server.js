@@ -56,6 +56,22 @@ const HTML_GT_RE = />/g
 const HTML_QUOTE_RE = /"/g
 const HTML_TAG_RE = /<[^>]*>/g
 const SPACE_RUN_RE = /\s+/g
+const WEB_SHARE_FILE_RE = /data-web-share-files-value="([^"]+)"/
+const WEB_SHARE_FILENAME_RE = /data-web-share-filename-value="([^"]+)"/
+const WEB_SHARE_TYPE_RE = /data-web-share-type-value="([^"]+)"/
+const AUDIO_SRC_RE = /<audio\b[^>]*\bsrc="([^"]+)"/
+const VIDEO_SRC_RE = /<video\b[^>]*\bsrc="([^"]+)"/
+const VIDEO_POSTER_RE = /<video\b[^>]*\bposter="([^"]+)"/
+const IMG_TAG_RE = /<img\b[^>]*>/g
+const IMG_ATTACHMENT_CLASS_RE = /\bclass="[^"]*message__attachment/
+const SRC_ATTR_RE = /\bsrc="([^"]+)"/
+const QUOT_ENTITY_RE = /&quot;/g
+const APOS_ENTITY_RE = /&apos;/g
+const NUM_APOS_ENTITY_RE = /&#39;/g
+const LT_ENTITY_RE = /&lt;/g
+const GT_ENTITY_RE = /&gt;/g
+const AMP_ENTITY_RE = /&amp;/g
+const AGENT_MESSAGE_ID_RE = /^c-\d+$/
 
 const hasAdminLogin = Boolean(CAMPFIRE_ADMIN_EMAIL && CAMPFIRE_ADMIN_PASSWORD)
 if (!CAMPFIRE_ADMIN_COOKIE && !hasAdminLogin) {
@@ -431,6 +447,132 @@ function stripTags(html) {
   return String(html || "").replace(HTML_TAG_RE, " ").replace(SPACE_RUN_RE, " ").trim()
 }
 
+// --- agent attachments ------------------------------------------------------
+//
+// Campfire webhooks carry only the message body, not its attachment, so for
+// each agent message the bridge reads the message's HTML from the bot API
+// (`GET .../messages.html`, which returns the room's latest page) and pulls
+// out the attachment URL and filename.
+
+function decodeHtml(value) {
+  return String(value || "")
+    .replace(AMP_ENTITY_RE, "&")
+    .replace(QUOT_ENTITY_RE, "\"")
+    .replace(APOS_ENTITY_RE, "'")
+    .replace(NUM_APOS_ENTITY_RE, "'")
+    .replace(LT_ENTITY_RE, "<")
+    .replace(GT_ENTITY_RE, ">")
+}
+
+function campfireAssetUrl(value) {
+  const raw = decodeHtml(value).trim()
+  if (!raw) return ""
+  try {
+    const url = new URL(raw, `${CAMPFIRE_URL}/`)
+    if (!url.pathname.startsWith("/rails/active_storage/")) return ""
+    return `${CAMPFIRE_URL}${url.pathname}${url.search}`
+  } catch {
+    return ""
+  }
+}
+
+function parseAttachment(block) {
+  const shareFile = block.match(WEB_SHARE_FILE_RE)
+  const blobUrl = campfireAssetUrl(shareFile ? shareFile[1] : "")
+  const filenameMatch = block.match(WEB_SHARE_FILENAME_RE)
+  const typeMatch = block.match(WEB_SHARE_TYPE_RE)
+  const filename = filenameMatch ? decodeHtml(filenameMatch[1]) : ""
+  const contentType = typeMatch ? decodeHtml(typeMatch[1]) : ""
+
+  const audioMatch = block.match(AUDIO_SRC_RE)
+  if (audioMatch) {
+    const url = campfireAssetUrl(audioMatch[1]) || blobUrl
+    if (url) return { kind: "audio", url, filename, contentType }
+  }
+
+  const videoMatch = block.match(VIDEO_SRC_RE)
+  if (videoMatch) {
+    const url = campfireAssetUrl(videoMatch[1]) || blobUrl
+    if (url) {
+      const attachment = { kind: "video", url, filename, contentType }
+      const posterMatch = block.match(VIDEO_POSTER_RE)
+      const poster = posterMatch ? campfireAssetUrl(posterMatch[1]) : ""
+      if (poster) attachment.poster = poster
+      return attachment
+    }
+  }
+
+  let imageUrl = ""
+  for (const tagHtml of block.match(IMG_TAG_RE) || []) {
+    if (IMG_ATTACHMENT_CLASS_RE.test(tagHtml)) {
+      const srcMatch = tagHtml.match(SRC_ATTR_RE)
+      if (srcMatch && !imageUrl) imageUrl = campfireAssetUrl(srcMatch[1])
+    }
+  }
+  if (imageUrl) {
+    const attachment = { kind: "image", url: imageUrl, filename, contentType }
+    if (blobUrl && blobUrl !== imageUrl) attachment.fullUrl = blobUrl
+    return attachment
+  }
+
+  if (blobUrl) return { kind: "file", url: blobUrl, filename, contentType }
+  return null
+}
+
+function messageBlock(html, messageId) {
+  const marker = `id="message_${messageId}"`
+  const start = html.indexOf(marker)
+  if (start === -1) return ""
+  const next = html.indexOf('id="message_', start + marker.length)
+  return next === -1 ? html.slice(start) : html.slice(start, next)
+}
+
+async function fetchRoomHtml(visitor) {
+  const res = await campfireRequest(
+    `${CAMPFIRE_URL}/rooms/${visitor.roomId}/${visitor.botKey}/messages.html`,
+    { timeout: 4000 }
+  )
+  return res.status === 200 ? res.body.toString("utf8") : ""
+}
+
+async function lookupAttachment(visitor, messageId) {
+  const html = await fetchRoomHtml(visitor)
+  if (!html) return null
+  return parseAttachment(messageBlock(html, messageId))
+}
+
+async function backfillVisitor(visitor) {
+  if (!visitor.roomId || !visitor.botKey) return
+  const pending = visitor.messages.filter((message) => message.role === "agent" && !message.attachment && AGENT_MESSAGE_ID_RE.test(message.id))
+  if (!pending.length) return
+  const html = await fetchRoomHtml(visitor)
+  if (!html) return
+  let changed = false
+  for (const message of pending) {
+    const attachment = parseAttachment(messageBlock(html, message.id.slice(2)))
+    if (attachment) {
+      message.attachment = attachment
+      if (!attachment.filename || message.body === attachment.filename) message.body = ""
+      changed = true
+    }
+  }
+  if (changed) {
+    saveState()
+    console.log(`campfire-support-widget: backfilled attachments for visitor ${visitor.token.slice(0, 8)}`)
+  }
+}
+
+/** Enrich agent messages stored before attachment support existed. */
+async function backfillAttachments() {
+  for (const visitor of Object.values(state.visitors)) {
+    try {
+      await backfillVisitor(visitor)
+    } catch (err) {
+      console.warn(`attachment backfill failed for visitor ${visitor.token.slice(0, 8)}:`, err.message)
+    }
+  }
+}
+
 function adminAuthorized(req, url) {
   if (!ADMIN_TOKEN) return false
   const header = req.headers.authorization || ""
@@ -660,15 +802,27 @@ const apiServer = http.createServer(async (req, res) => {
       const body = payload.message && payload.message.body
         ? (payload.message.body.plain || stripTags(payload.message.body.html))
         : ""
-      if (body) {
-        appendMessage(visitor, {
-          id: messageId,
-          role: "agent",
-          author: (payload.user && payload.user.name) || "Support",
-          body,
-          at: Date.now()
-        })
+      const message = {
+        id: messageId,
+        role: "agent",
+        author: (payload.user && payload.user.name) || "Support",
+        body,
+        at: Date.now()
       }
+
+      if (payload.message && payload.message.id != null) {
+        try {
+          const attachment = await lookupAttachment(visitor, payload.message.id)
+          if (attachment) {
+            message.attachment = attachment
+            if (!attachment.filename || message.body === attachment.filename) message.body = ""
+          }
+        } catch (err) {
+          console.warn(`attachment lookup failed for message ${payload.message.id}:`, err.message)
+        }
+      }
+
+      if (message.body || message.attachment) appendMessage(visitor, message)
       sendEmpty(res, 200)
       return
     }
@@ -714,6 +868,8 @@ apiServer.listen(API_PORT, () => {
 siteServer.listen(SITE_PORT, () => {
   console.log(`campfire-support-widget: demo site on :${SITE_PORT}`)
 })
+
+backfillAttachments().catch((err) => console.warn("attachment backfill failed:", err.message))
 
 process.on("uncaughtException", (err) => {
   console.error("campfire-support-widget: uncaught:", err)

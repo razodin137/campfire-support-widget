@@ -61,6 +61,10 @@
     .bubble.visitor { align-self: flex-end; background: #1f2937; color: #fff; border-bottom-right-radius: 4px; }
     .bubble.agent { align-self: flex-start; background: #e5e7eb; color: #111827; border-bottom-left-radius: 4px; }
     .meta { font-size: 10px; opacity: 0.65; margin-bottom: 2px; }
+    .attachment-image { display: block; max-width: 100%; height: auto; border-radius: 8px; }
+    .attachment-audio { display: block; width: 230px; max-width: 100%; }
+    .attachment-video { display: block; width: 100%; height: auto; border-radius: 8px; }
+    .attachment-file { color: inherit; text-decoration: underline; word-break: break-word; }
     .composer {
       display: flex; gap: 8px; padding: 10px;
       border-top: 1px solid #e5e7eb; background: #fff;
@@ -205,6 +209,47 @@
     log.scrollTop = log.scrollHeight
   }
 
+  function renderAttachment(attachment) {
+    if (!attachment || !attachment.url) return null
+    if (attachment.kind === "image") {
+      const link = document.createElement("a")
+      link.href = attachment.fullUrl || attachment.url
+      link.target = "_blank"
+      link.rel = "noopener noreferrer"
+      const img = document.createElement("img")
+      img.className = "attachment-image"
+      img.src = attachment.url
+      img.alt = attachment.filename || "Image"
+      img.loading = "lazy"
+      link.appendChild(img)
+      return link
+    }
+    if (attachment.kind === "audio") {
+      const audio = document.createElement("audio")
+      audio.className = "attachment-audio"
+      audio.src = attachment.url
+      audio.controls = true
+      audio.preload = "none"
+      return audio
+    }
+    if (attachment.kind === "video") {
+      const video = document.createElement("video")
+      video.className = "attachment-video"
+      video.src = attachment.url
+      if (attachment.poster) video.poster = attachment.poster
+      video.controls = true
+      video.preload = "none"
+      return video
+    }
+    const link = document.createElement("a")
+    link.className = "attachment-file"
+    link.href = attachment.url
+    link.target = "_blank"
+    link.rel = "noopener noreferrer"
+    link.textContent = attachment.filename || "Attachment"
+    return link
+  }
+
   function append(message) {
     if (!message || !message.id || rendered.has(message.id)) return
     rendered.add(message.id)
@@ -217,10 +262,14 @@
     meta.className = "meta"
     const time = new Date(message.at || Date.now()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
     meta.textContent = `${message.author || ""} · ${time}`
-    const body = document.createElement("div")
-    body.textContent = message.body
     bubble.appendChild(meta)
-    bubble.appendChild(body)
+    if (message.body) {
+      const body = document.createElement("div")
+      body.textContent = message.body
+      bubble.appendChild(body)
+    }
+    const attachment = renderAttachment(message.attachment)
+    if (attachment) bubble.appendChild(attachment)
     log.appendChild(bubble)
     scrollToBottom()
 

@@ -38,6 +38,13 @@ flowchart LR
   routes it to that visitor's open widgets over SSE. In direct rooms every
   agent message fires the webhook; in open or group rooms a bot is notified
   only when `@mentioned`, which is why the bridge opens a direct room.
+- **Agent attachments.** Campfire webhooks carry only the message body, not
+  its attachment. For each agent message the bridge reads the room's latest
+  message HTML from the bot API (`GET .../messages.html`) and extracts the
+  attachment URL, filename, and type: images render inline, audio and video get
+  players, and other files show as links. The URLs are Campfire's signed Active
+  Storage URLs. Agent messages already stored before this support existed are
+  enriched on bridge startup.
 - **Why not embed Campfire directly?** Campfire has no guest access or
   embeddable UI, and its session cookie is SameSite=Lax. Signing visitors into
   your team's Campfire account would expose the rest of the workspace. Bot keys
@@ -258,6 +265,10 @@ spam, not as the only defense; rate-limit at your reverse proxy too.
   arrive immediately.
 - **Keep secrets on the bridge.** Bot keys, the admin session, and visitor
   state live in `DATA_DIR/state.json`; the widget never sees them.
+- **Attachments load from Campfire.** Image, audio, and video URLs point at
+  `CAMPFIRE_URL`'s `/rails/active_storage/...`; visitors' browsers must be able
+  to reach that origin (true for any public Campfire deployment). The bridge
+  does not proxy attachment bytes.
 - **Protect the webhook and admin API.** Set `WEBHOOK_TOKEN` and register the
   bot webhook URLs with the matching `?token=` (the bridge does this itself),
   and set `ADMIN_TOKEN` before exposing `/admin/*`.
@@ -281,7 +292,8 @@ spam, not as the only defense; rate-limit at your reverse proxy too.
   by the bridge.
 - **Persistence is one JSON file**, capped at the last 200 messages per
   visitor. Use SQLite/Postgres for serious volume.
-- **Attachments, typing indicators, and presence** are not implemented.
+- **Visitor uploads, typing indicators, and presence** are not implemented;
+  only agent-sent attachments are rendered in the widget.
 
 ## Checks
 
