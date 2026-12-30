@@ -1,10 +1,10 @@
 /* Campfire support widget — visitor widget + agent relay.
  *
  * Each visitor gets their own Campfire conversation: on the first message the
- * bridge creates a bot named for the visitor's IP and a direct room between
- * that bot and the support agent (the admin account the bridge signs in as).
- * Visitor messages post through the bot API; agent replies arrive via the
- * bot's webhook and fan out to that visitor's widgets over SSE. Banned IPs are
+ * bridge creates a bot named for the visitor's chat ID and a room with the
+ * support agent or team. Visitor messages post through the bot API; agent
+ * replies arrive via the bot's webhook (in rooms mode when the agent mentions
+ * the bot) and fan out to that visitor's widgets over SSE. Banned IPs are
  * refused at the bridge.
  *
  *   API_PORT  (4321): GET /widget.js, GET /api/messages, POST /api/messages,
@@ -81,14 +81,11 @@ const TIMEZONE_RE = /^[A-Za-z0-9_+\-/]{1,64}$/
 const LANGUAGE_RE = /^[A-Za-z0-9-]{1,32}$/
 const MAX_NAME_LENGTH = 40
 const BOT_EDIT_PAGE_RE = /\/account\/bots\/\d+\/edit/
-const MESSAGE_LOCATION_RE = /\/messages\/(\d+)/
-const LINK_NEXT_RE = /<([^>]+)>;\s*rel="next"/
 const USER_ACCOUNT_RE = /\/account\/users\/(\d+)/
 const USER_NAME_RE = /<strong>([^<]+)<\/strong>/
 const USER_LIST_MARKER = 'id="account_users"'
 const TURBO_FRAME_END = "</turbo-frame>"
 const CURRENT_USER_LINK = "/users/me/profile"
-const MAX_SYNC_PAGES = 10
 const LINE_BREAK_RE = /\r?\n/
 const YAML_KEY_RE = /^[A-Za-z0-9_-]+$/
 const YAML_ESCAPE_RE = /\\(["\\])/g
@@ -103,9 +100,6 @@ const WIDGET_DEFAULTS = {
   greeting: "Send us a message and we'll get back to you here."
 }
 const SUPPORT_MODE_DEFAULT = "direct"
-const POLL_INTERVAL_DEFAULT = 3000
-const POLL_INTERVAL_MIN = 1000
-const POLL_INTERVAL_MAX = 60000
 const MAX_SUPPORT_MEMBERS = 100
 const GHOST_AUTH_DEFAULT = "off"
 const GHOST_SESSION_TTL = 12 * 60 * 60 * 1000
@@ -120,8 +114,8 @@ if (!CAMPFIRE_ADMIN_COOKIE && !hasAdminLogin) {
   console.error("campfire-support-widget: set CAMPFIRE_ADMIN_EMAIL and CAMPFIRE_ADMIN_PASSWORD (or CAMPFIRE_ADMIN_COOKIE)")
   process.exit(1)
 }
-if (process.env.SUPPORT_MODE || process.env.SUPPORT_MEMBERS || process.env.POLL_INTERVAL_MS) {
-  console.warn("campfire-support-widget: SUPPORT_MODE/SUPPORT_MEMBERS/POLL_INTERVAL_MS are ignored; set support_mode/support_members/poll_interval_ms in config.yml or /admin/settings")
+if (process.env.SUPPORT_MODE || process.env.SUPPORT_MEMBERS) {
+  console.warn("campfire-support-widget: SUPPORT_MODE/SUPPORT_MEMBERS are ignored; set support_mode/support_members in config.yml or /admin/settings")
 }
 
 // --- state: visitors, bans, message history ---------------------------------
@@ -147,12 +141,8 @@ function saveState() {
 
 const clientsByVisitor = new Map()
 const provisioning = new Map()
-const syncing = new Map()
-const pollErrors = new Map()
 const avatarCache = new Map()
 const attachmentCache = new Map()
-let polling = false
-let pollTimer = null
 
 function sendToVisitor(token, event, data) {
   const clients = clientsByVisitor.get(token)
@@ -714,13 +704,6 @@ function parseSupportMembers(value) {
   return members
 }
 
-function normalizePollInterval(value) {
-  const text = String(value ?? "").trim()
-  if (!DIGITS_RE.test(text)) return 0
-  const interval = Number(text)
-  return interval >= POLL_INTERVAL_MIN && interval <= POLL_INTERVAL_MAX ? interval : 0
-}
-
 function normalizeGhostAuth(value) {
   const mode = String(value || "").trim().toLowerCase()
   return mode === "off" || mode === "optional" || mode === "required" || mode === "paid" ? mode : ""
@@ -744,7 +727,6 @@ function settingsFrom(source) {
     supportEmail: normalizeEmail(source.support_email) || SUPPORT_EMAIL_FALLBACK,
     supportMode: normalizeSupportMode(source.support_mode) || SUPPORT_MODE_DEFAULT,
     supportMembers: parseSupportMembers(source.support_members),
-    pollIntervalMs: normalizePollInterval(source.poll_interval_ms) || POLL_INTERVAL_DEFAULT,
     ghostAuth: normalizeGhostAuth(source.ghost_auth) || GHOST_AUTH_DEFAULT,
     ghostUrl: normalizeGhostUrl(source.ghost_url)
   }
@@ -759,7 +741,6 @@ function settingsPayload() {
     support_email: SETTINGS.supportEmail,
     support_mode: SETTINGS.supportMode,
     support_members: SETTINGS.supportMembers.join(", "),
-    poll_interval_ms: SETTINGS.pollIntervalMs,
     ghost_auth: SETTINGS.ghostAuth,
     ghost_url: SETTINGS.ghostUrl,
     ghost_admin_key_configured: Boolean(GHOST_ADMIN_API_KEY)
@@ -815,6 +796,23 @@ function chatIdFor(visitor) {
 
 function botNameFor(visitor) {
   return chatIdFor(visitor)
+}
+
+function botMentionFor(visitor) {
+  return `@${visitor.botName || chatIdFor(visitor)}`
+}
+
+function stripBotMention(visitor, text) {
+  return String(text || "").split(botMentionFor(visitor)).join("").trim()
+}
+
+function stripMentionHtml(visitor, html) {
+  const mention = botMentionFor(visitor)
+  const escaped = mention.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return String(html || "")
+    .replace(new RegExp(`<([a-z][a-z0-9]*)\\b[^>]*>\\s*${escaped}\\s*</\\1>`, "gi"), "")
+    .split(mention).join("")
+    .trim()
 }
 
 function roomNameFor(visitor) {
@@ -984,9 +982,10 @@ function displayUrl(url) {
 }
 
 function contextCardHtml(visitor) {
+  const chatId = chatIdFor(visitor)
   const email = visitor.email ? `<a href="mailto:${escapeHtml(visitor.email)}">${escapeHtml(visitor.email)}</a>` : "—"
   const rows = [
-    [ "Chat ID", escapeHtml(chatIdFor(visitor)) ],
+    [ "Chat ID", escapeHtml(chatId) ],
     [ "Email", email ],
     [ "IP", escapeHtml(visitor.ip) ],
     [ "Language", escapeHtml(visitor.language || "unknown") ],
@@ -1000,7 +999,10 @@ function contextCardHtml(visitor) {
   }
   const items = rows.map(([ label, value ]) => `<li><strong>${label}:</strong> ${value}</li>`).join("")
   const name = escapeHtml(visitor.name || "(no name)")
-  return `<div class="lexxy-content"><h3>New chat from ${name}</h3><ul>${items}</ul></div>`
+  const mention = SETTINGS.supportMode === "rooms"
+    ? `<p>Mention <strong>@${escapeHtml(chatId)}</strong> in your reply to trigger the webhook and deliver it to the visitor.</p>`
+    : ""
+  return `<div class="lexxy-content"><h3>New chat from ${name}</h3><ul>${items}</ul>${mention}</div>`
 }
 
 /** First message in the DM, before the visitor's: agent-only context card. */
@@ -1020,21 +1022,12 @@ function ensureConversation(visitor) {
   return task
 }
 
-function rememberMessageCursor(visitor, messageId) {
-  if (!Number.isFinite(messageId) || messageId <= 0) return
-  if (visitor.lastMessageId && visitor.lastMessageId >= messageId) return
-  visitor.lastMessageId = messageId
-  saveState()
-}
-
 async function postToCampfire(visitor, text, contentType = "text/plain") {
   const res = await campfireRequest(
     `${CAMPFIRE_URL}/rooms/${visitor.roomId}/${visitor.botKey}/messages.json`,
     { method: "POST", headers: { "content-type": contentType }, body: text }
   )
   if (res.status !== 201) throw new Error(`campfire bot post failed (${res.status})`)
-  const location = (res.location || "").match(MESSAGE_LOCATION_RE)
-  if (location) rememberMessageCursor(visitor, Number(location[1]))
 }
 
 // --- visitors ---------------------------------------------------------------
@@ -1356,37 +1349,15 @@ async function fetchRoomHtml(visitor) {
   return res.status === 200 ? res.body.toString("utf8") : ""
 }
 
-function nextPagePath(linkHeader) {
-  const match = String(linkHeader || "").match(LINK_NEXT_RE)
-  if (!match) return ""
-  try {
-    const url = new URL(decodeHtml(match[1]), `${CAMPFIRE_URL}/`)
-    if (!url.pathname.startsWith("/rooms/") || !url.searchParams.has("after")) return ""
-    return `${url.pathname}${url.search}`
-  } catch {
-    return ""
-  }
-}
-
-async function fetchRoomMessagesPage(visitor, pathname = "") {
-  const target = pathname || `/rooms/${visitor.roomId}/${visitor.botKey}/messages.json`
-  const res = await campfireRequest(`${CAMPFIRE_URL}${target}`, { timeout: 4000 })
-  if (res.status !== 200) throw new Error(`campfire messages fetch failed (${res.status})`)
-  let parsed
-  try {
-    parsed = JSON.parse(res.body.toString("utf8"))
-  } catch {
-    parsed = []
-  }
-  return {
-    messages: Array.isArray(parsed) ? parsed : [],
-    next: nextPagePath(res.headers.link)
-  }
-}
-
 async function fetchRoomMessagesJson(visitor) {
   try {
-    return (await fetchRoomMessagesPage(visitor)).messages
+    const res = await campfireRequest(
+      `${CAMPFIRE_URL}/rooms/${visitor.roomId}/${visitor.botKey}/messages.json`,
+      { timeout: 4000 }
+    )
+    if (res.status !== 200) return []
+    const parsed = JSON.parse(res.body.toString("utf8"))
+    return Array.isArray(parsed) ? parsed : []
   } catch {
     return []
   }
@@ -1461,142 +1432,6 @@ async function backfillAttachments() {
   }
 }
 
-// --- rooms mode: polling agent replies --------------------------------------
-//
-// Campfire fires a bot's webhook for every agent message in a direct room, but
-// in an open or closed room only when the bot is @mentioned. A shared support
-// room therefore reads new messages through the bot API instead: the same
-// `messages.json` index the bot already uses for backfill, paginated with
-// `?after=<last id>`.
-
-function stripBotMention(visitor, text) {
-  const mention = `@${visitor.botName || chatIdFor(visitor)}`
-  return String(text || "").split(mention).join("").trim()
-}
-
-function messageTime(value) {
-  const parsed = Date.parse(value || "")
-  return Number.isFinite(parsed) ? parsed : Date.now()
-}
-
-function agentMessageFrom(visitor, remote, html) {
-  const creator = remote.creator || {}
-  const body = remote.body || {}
-  const message = {
-    id: `c-${remote.id}`,
-    role: "agent",
-    author: creator.name || "Support",
-    body: stripBotMention(visitor, typeof body.plain_text === "string" ? body.plain_text : ""),
-    at: messageTime(remote.created_at)
-  }
-  if (typeof body.html === "string" && body.html.trim()) message.html = body.html
-
-  const avatarPath = normalizeAvatarPath(creator.avatar_url)
-  if (avatarPath) message.avatar = avatarProxyUrl(avatarPath)
-
-  const block = html ? messageBlock(html, remote.id) : ""
-  if (block) {
-    const avatar = parseAvatar(block)
-    if (avatar) message.avatar = avatar
-    const attachment = parseAttachment(block)
-    if (attachment) {
-      message.attachment = attachment
-      if (!attachment.filename || message.body === attachment.filename) message.body = ""
-    }
-  }
-  return message
-}
-
-async function pullVisitorMessages(visitor) {
-  const basePath = `/rooms/${visitor.roomId}/${visitor.botKey}/messages.json`
-  const cursor = Number.isInteger(visitor.lastMessageId) && visitor.lastMessageId > 0 ? visitor.lastMessageId : 0
-  let page = await fetchRoomMessagesPage(visitor, cursor ? `${basePath}?after=${cursor}` : basePath)
-  const pages = [ page ]
-  if (cursor) {
-    while (page.next && pages.length < MAX_SYNC_PAGES) {
-      page = await fetchRoomMessagesPage(visitor, page.next)
-      pages.push(page)
-    }
-  }
-
-  const known = new Set(visitor.messages.map((message) => message.id))
-  const fresh = []
-  let nextCursor = cursor
-  for (const current of pages) {
-    for (const remote of current.messages) {
-      const id = Number(remote && remote.id)
-      if (Number.isFinite(id) && id > 0) {
-        if (id > nextCursor) nextCursor = id
-        const creatorId = remote.creator && remote.creator.id != null ? String(remote.creator.id) : ""
-        const fromBot = visitor.botId != null && creatorId === String(visitor.botId)
-        const messageId = `c-${id}`
-        if (!fromBot && !known.has(messageId)) {
-          known.add(messageId)
-          fresh.push(remote)
-        }
-      }
-    }
-  }
-
-  if (fresh.length) {
-    const html = await fetchRoomHtml(visitor).catch(() => "")
-    for (const remote of fresh) {
-      const message = agentMessageFrom(visitor, remote, html)
-      if (message.body || message.attachment) appendMessage(visitor, message)
-    }
-  }
-
-  if (nextCursor !== cursor) {
-    visitor.lastMessageId = nextCursor
-    saveState()
-  }
-}
-
-function syncVisitor(visitor) {
-  if (SETTINGS.supportMode !== "rooms" || !visitor.roomId || !visitor.botKey) return Promise.resolve()
-  if (syncing.has(visitor.token)) return syncing.get(visitor.token)
-  const task = pullVisitorMessages(visitor).finally(() => syncing.delete(visitor.token))
-  syncing.set(visitor.token, task)
-  return task
-}
-
-function scheduleRoomPoll() {
-  if (pollTimer) {
-    clearTimeout(pollTimer)
-    pollTimer = null
-  }
-  if (SETTINGS.supportMode !== "rooms") return
-  pollTimer = setTimeout(async () => {
-    pollTimer = null
-    await pollActiveVisitors()
-    scheduleRoomPoll()
-  }, SETTINGS.pollIntervalMs)
-  pollTimer.unref?.()
-}
-
-async function pollActiveVisitors() {
-  if (SETTINGS.supportMode !== "rooms" || polling) return
-  polling = true
-  try {
-    const active = Object.values(state.visitors).filter((visitor) => visitor.roomId && visitor.botKey && clientsByVisitor.has(visitor.token))
-    for (const visitor of active) {
-      try {
-        await syncVisitor(visitor)
-        pollErrors.delete(visitor.token)
-      } catch (err) {
-        if (pollErrors.get(visitor.token) !== err.message) {
-          pollErrors.set(visitor.token, err.message)
-          console.warn(`campfire-support-widget: room sync failed for ${chatIdFor(visitor)}:`, err.message)
-        }
-      }
-    }
-  } catch (err) {
-    console.warn("campfire-support-widget: room poll failed:", err.message)
-  } finally {
-    polling = false
-  }
-}
-
 function adminAuthorized(req, url) {
   if (!ADMIN_TOKEN) return false
   const header = req.headers.authorization || ""
@@ -1650,14 +1485,6 @@ async function handleAdmin(req, res, url) {
     if (typeof payload.support_members === "string") {
       updates.support_members = parseSupportMembers(payload.support_members).join(", ")
     }
-    if (payload.poll_interval_ms !== undefined) {
-      const interval = normalizePollInterval(payload.poll_interval_ms)
-      if (!interval) {
-        sendJson(res, 422, { error: `Poll interval must be between ${POLL_INTERVAL_MIN} and ${POLL_INTERVAL_MAX} milliseconds.` })
-        return
-      }
-      updates.poll_interval_ms = String(interval)
-    }
     if (typeof payload.ghost_auth === "string") {
       const mode = normalizeGhostAuth(payload.ghost_auth)
       if (!mode) {
@@ -1697,11 +1524,9 @@ async function handleAdmin(req, res, url) {
     SETTINGS.supportEmail = fresh.supportEmail
     SETTINGS.supportMode = fresh.supportMode
     SETTINGS.supportMembers = fresh.supportMembers
-    SETTINGS.pollIntervalMs = fresh.pollIntervalMs
     SETTINGS.ghostAuth = fresh.ghostAuth
     SETTINGS.ghostUrl = fresh.ghostUrl
     resetGhostCaches()
-    scheduleRoomPoll()
     console.log("campfire-support-widget: settings updated")
     sendJson(res, 200, { settings: settingsPayload() })
     return
@@ -1965,13 +1790,6 @@ const apiServer = http.createServer(async (req, res) => {
         sendJson(res, gate.status, { error: gate.error, code: gate.code, ...chatConfigPayload() }, corsHeaders(req))
         return
       }
-      if (SETTINGS.supportMode === "rooms" && visitor.roomId) {
-        try {
-          await syncVisitor(visitor)
-        } catch (err) {
-          console.warn(`campfire-support-widget: room sync failed for ${chatIdFor(visitor)}:`, err.message)
-        }
-      }
       sendJson(res, 200, {
         token: visitor.token,
         chatId: chatIdFor(visitor),
@@ -2186,8 +2004,9 @@ const apiServer = http.createServer(async (req, res) => {
       return
     }
 
-    // Campfire bot webhook: an agent posted in a visitor's direct room. Answer
-    // 200 with an empty body so the bot doesn't post an automatic reply.
+    // Campfire bot webhook: an agent posted in a visitor's room (in rooms mode
+    // after mentioning the bot). Strip the mention and answer 200 with an empty
+    // body so the bot doesn't post an automatic reply.
     if (pathname === "/webhook" && req.method === "POST") {
       if (WEBHOOK_TOKEN && !sameToken(url.searchParams.get("token") || "", WEBHOOK_TOKEN)) {
         sendEmpty(res, 403)
@@ -2216,9 +2035,10 @@ const apiServer = http.createServer(async (req, res) => {
       }
 
       const messageId = payload.message && payload.message.id != null ? `c-${payload.message.id}` : `c-${Date.now()}`
-      const body = payload.message && payload.message.body
+      const rawBody = payload.message && payload.message.body
         ? (payload.message.body.plain || stripTags(payload.message.body.html))
         : ""
+      const body = stripBotMention(visitor, rawBody)
       const message = {
         id: messageId,
         role: "agent",
@@ -2229,7 +2049,10 @@ const apiServer = http.createServer(async (req, res) => {
       const rawHtml = payload.message && payload.message.body && typeof payload.message.body.html === "string"
         ? payload.message.body.html
         : ""
-      if (rawHtml.trim()) message.html = rawHtml
+      if (rawHtml.trim()) {
+        const html = stripMentionHtml(visitor, rawHtml)
+        if (html) message.html = html
+      }
 
       if (payload.message && payload.message.id != null) {
         try {
@@ -2291,8 +2114,6 @@ apiServer.listen(API_PORT, () => {
   console.log(`campfire-support-widget: api + widget on :${API_PORT}`)
   console.log(`campfire-support-widget: support mode ${SETTINGS.supportMode}`)
 })
-
-scheduleRoomPoll()
 
 siteServer.listen(SITE_PORT, () => {
   console.log(`campfire-support-widget: demo site on :${SITE_PORT}`)

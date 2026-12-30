@@ -46,7 +46,8 @@ flowchart LR
   bot-authored messages, so the customer never sees it. The card is posted as
   HTML through the bot API (Campfire stores and renders it as rich text) with
   all values escaped and URLs restricted to http/https. In `rooms` mode every
-  member of the closed room sees the card.
+  member of the closed room sees the card, along with a reminder to mention
+  `@chat-xxxxxxxx` in each reply so the webhook fires.
 - **Visitor identity.** The browser keeps a random visitor token in
   `localStorage` (`support-chat-token`) and sends it as `X-Visitor-Token`.
   Before a new chat starts, the widget fades in a one-time prompt asking for
@@ -69,14 +70,12 @@ flowchart LR
 - **Agent replies.** In `direct` mode every agent message in the visitor's
   direct room fires that bot's webhook (the bridge), which routes it to the
   visitor's open widgets over SSE. In `rooms` (or any open/closed) mode
-  Campfire notifies a bot only when it is `@mentioned`, so the bridge instead
-  reads new agent messages through the bot API
-  (`GET /rooms/:room_id/:bot_key/messages.json?after=<last id>`) every
-  `poll_interval_ms` for visitors with an open widget, and once more on
-  `GET /api/messages` to catch up when a widget reopens. Messages posted with
-  an `@chat-xxxxxxxx` mention still arrive by webhook and are deduplicated by
-  Campfire message id. Polled replies keep the agent's own Campfire name,
-  avatar, rich HTML, and attachments.
+  Campfire notifies a bot only when it is `@mentioned`, so the context card
+  tells agents to mention `@chat-xxxxxxxx` in each reply. The webhook handler
+  strips that mention before fanning the message out to the visitor's open
+  widgets; replies are deduplicated by Campfire message id and keep the
+  agent's own Campfire name, avatar, rich HTML, and attachments. No polling
+  is used.
 - **Agent attachments.** Campfire webhooks carry only the message body, not
   its attachment. For each agent message the bridge reads the room's latest
   message HTML from the bot API (`GET .../messages.html`) and extracts the
@@ -218,10 +217,10 @@ Add one script tag to the site; the widget derives the bridge URL from its own
 
 **Settings page:** open `/admin/settings` on the bridge (for example
 `https://chat.example.com/admin/settings`) and edit widget copy, support email,
-routing (support mode, support members, poll interval), and Ghost member login
-(member access, Ghost URL) in the form. Saved changes apply immediately (widget
-copy on the next widget load, routing on new conversations or the next poll
-tick) and are written back to `config.yml`; no restart or rebuild needed. The
+routing (support mode, support members), and Ghost member login (member access,
+Ghost URL) in the form. Saved changes apply immediately (widget copy on the
+next widget load, routing on new conversations) and are written back to
+`config.yml`; no restart or rebuild needed. The
 page and its `GET/POST /admin/settings.json` endpoints are **unauthenticated
 for now** — keep the bridge private or put reverse-proxy auth in front of
 `/admin/settings*` before exposing it publicly.
@@ -241,30 +240,27 @@ support_email: support@example.com
 
 support_mode: rooms
 support_members: John, Sarah
-poll_interval_ms: 3000
 
 ghost_auth: off
 ghost_url: ""
 ```
 
-| Key                | Default                                             | Purpose                                                                                                |
-| ------------------ | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `title`            | `Support`                                           | Header title                                                                                           |
-| `subtitle`         | `We usually reply in a few minutes`                 | Header subtitle before a visitor introduces themselves                                                 |
-| `launcher`         | `Chat with us`                                      | Launcher button label                                                                                  |
-| `greeting`         | `Send us a message and we'll get back to you here.` | Empty-chat hint                                                                                        |
-| `support_email`    | unset                                               | Support email shown as a `mailto:` link in the header; blank hides it (falls back to `SUPPORT_EMAIL`)  |
-| `support_mode`     | `direct`                                            | `direct` = Ping with signed-in admin; `rooms` = closed room shared with `support_members`              |
-| `support_members`  | unset                                               | Rooms mode only: comma-separated Campfire display names or numeric user ids added to each new room     |
-| `poll_interval_ms` | `3000`                                              | Rooms mode only: how often active rooms are polled for agent replies (1000–60000 ms)                   |
-| `ghost_auth`       | `off`                                               | Ghost member login: `off`, `optional`, `required` (members only), or `paid` (paid/comped members only) |
-| `ghost_url`        | unset                                               | Ghost site origin, e.g. `https://blog.example.com`; required when `ghost_auth` is not `off`            |
+| Key               | Default                                             | Purpose                                                                                                |
+| ----------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `title`           | `Support`                                           | Header title                                                                                           |
+| `subtitle`        | `We usually reply in a few minutes`                 | Header subtitle before a visitor introduces themselves                                                 |
+| `launcher`        | `Chat with us`                                      | Launcher button label                                                                                  |
+| `greeting`        | `Send us a message and we'll get back to you here.` | Empty-chat hint                                                                                        |
+| `support_email`   | unset                                               | Support email shown as a `mailto:` link in the header; blank hides it (falls back to `SUPPORT_EMAIL`)  |
+| `support_mode`    | `direct`                                            | `direct` = Ping with signed-in admin; `rooms` = closed room shared with `support_members`              |
+| `support_members` | unset                                               | Rooms mode only: comma-separated Campfire display names or numeric user ids added to each new room     |
+| `ghost_auth`      | `off`                                               | Ghost member login: `off`, `optional`, `required` (members only), or `paid` (paid/comped members only) |
+| `ghost_url`       | unset                                               | Ghost site origin, e.g. `https://blog.example.com`; required when `ghost_auth` is not `off`            |
 
 Values are bounded (title 60, subtitle 120, launcher 40, greeting 200
 characters); `support_email` must look like an email address or it is ignored.
 Blank values fall back to the defaults above, or to `SUPPORT_EMAIL` for the
-email. `support_mode` accepts `direct` or `rooms`; `poll_interval_ms` must be
-an integer between 1000 and 60000. `ghost_auth` accepts `off`, `optional`,
+email. `support_mode` accepts `direct` or `rooms`. `ghost_auth` accepts `off`, `optional`,
 `required`, or `paid`; `ghost_url` must be a valid http(s) URL. Unknown keys
 are ignored and malformed lines are logged and skipped. Set
 `CONFIG_FILE=/path/to/file.yml` to read a different file.
@@ -463,10 +459,10 @@ visitor's conversation. The widget is identical in both modes.
   back to the signed-in administrator). Any member sees the conversation and
   answers as themselves; if one agent is busy, another can pick it up. Because
   Campfire only sends webhooks for `@mentions` outside direct rooms, the
-  bridge polls the bot API for new agent messages every `poll_interval_ms`
-  while a visitor's widget is open (see Agent replies above). Campfire's
-  admin pages do not expose email addresses, which is why members are named
-  by display name or numeric user id.
+  context card tells agents to mention `@chat-xxxxxxxx` in each reply, and the
+  webhook handler strips the mention before delivering the message (see Agent
+  replies above). Campfire's admin pages do not expose email addresses, which
+  is why members are named by display name or numeric user id.
 
 Both modes provision through the Campfire administrator session (email +
 password or cookie), never through the bot key alone. Changing `support_mode`
@@ -584,8 +580,8 @@ Notes and limits:
 - **Direct mode is single-agent.** Visitor DMs open between each visitor bot
   and the administrator account the bridge signs in as. For a team, set
   `support_mode: rooms` in `config.yml` or the settings page: each visitor gets
-  a closed room shared with `support_members`, and agent replies are collected
-  by polling the bot API.
+  a closed room shared with `support_members`, and agent replies arrive by
+  mention-triggered webhooks.
 - **Rooms mode depends on Campfire's admin pages.** Provisioning and member
   lookup parse and submit Campfire's HTML admin forms (`/account/edit`,
   `/rooms/closeds`); a Campfire UI change can break them. Support members are

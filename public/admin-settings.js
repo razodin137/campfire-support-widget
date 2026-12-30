@@ -4,7 +4,7 @@
   const settingsForm = document.getElementById("settings-form")
   const settingsSave = document.getElementById("settings-save")
   const settingsStatus = document.getElementById("settings-status")
-  const FIELDS = [ "title", "subtitle", "launcher", "greeting", "support_email", "support_mode", "support_members", "poll_interval_ms", "ghost_auth", "ghost_url" ]
+  const FIELDS = [ "title", "subtitle", "launcher", "greeting", "support_email", "support_mode", "support_members", "ghost_auth", "ghost_url" ]
   const ghostKeyStatus = document.getElementById("ghost-key-status")
 
   function setMessage(text, kind) {

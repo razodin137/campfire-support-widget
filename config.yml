@@ -24,9 +24,6 @@ support_mode: rooms
 # added to each new visitor room. Blank uses only the signed-in admin.
 support_members: ""
 
-# Rooms mode only: milliseconds between polls of active rooms (1000-60000).
-poll_interval_ms: 1000
-
 # Ghost member login:
 #   off      = anonymous visitors (default)
 #   optional = signed-in Ghost members skip the name prompt; anonymous visitors allowed
