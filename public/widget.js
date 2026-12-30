@@ -49,6 +49,14 @@
       font-size: 20px; line-height: 1; padding: 2px 6px; opacity: 0.8;
     }
     .close:hover { opacity: 1; }
+    .identity { padding: 8px 10px 0; background: #fff; }
+    .name-input {
+      width: 100%; height: 30px; padding: 0 10px;
+      border: 1px solid #e5e7eb; border-radius: 8px;
+      background: #fff; color: inherit; outline: none;
+      font: 12px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    .name-input:focus { border-color: #9ca3af; }
     .log {
       flex: 1; overflow-y: auto; padding: 14px;
       display: flex; flex-direction: column; gap: 8px; background: #f9fafb;
@@ -126,6 +134,19 @@
   header.appendChild(close)
   panel.appendChild(header)
 
+  const identity = document.createElement("div")
+  identity.className = "identity"
+  const nameInput = document.createElement("input")
+  nameInput.className = "name-input"
+  nameInput.type = "text"
+  nameInput.name = "visitor-name"
+  nameInput.placeholder = "Your name (optional)"
+  nameInput.autocomplete = "name"
+  nameInput.maxLength = 40
+  nameInput.setAttribute("aria-label", "Your name")
+  identity.appendChild(nameInput)
+  panel.appendChild(identity)
+
   const log = document.createElement("div")
   log.className = "log"
   log.setAttribute("aria-live", "polite")
@@ -158,11 +179,35 @@
   let connected = false
   let banned = false
   let visitorToken = ""
+  let visitorName = ""
   try {
     visitorToken = localStorage.getItem("campfire-visitor-token") || ""
+    visitorName = localStorage.getItem("campfire-visitor-name") || ""
   } catch {
     visitorToken = ""
+    visitorName = ""
   }
+  nameInput.value = visitorName
+
+  function setVisitorName(name) {
+    const cleaned = String(name || "").trim().slice(0, 40)
+    visitorName = cleaned
+    if (nameInput.value !== cleaned) nameInput.value = cleaned
+    try {
+      localStorage.setItem("campfire-visitor-name", cleaned)
+    } catch {
+      /* storage unavailable — keep the in-memory name */
+    }
+  }
+
+  nameInput.addEventListener("input", () => {
+    visitorName = nameInput.value.trim().slice(0, 40)
+    try {
+      localStorage.setItem("campfire-visitor-name", visitorName)
+    } catch {
+      /* storage unavailable — keep the in-memory name */
+    }
+  })
 
   function setVisitorToken(token) {
     if (!token || token === visitorToken) return
@@ -261,7 +306,8 @@
     const meta = document.createElement("div")
     meta.className = "meta"
     const time = new Date(message.at || Date.now()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-    meta.textContent = `${message.author || ""} · ${time}`
+    const author = message.role === "visitor" ? (visitorName || message.author || "You") : (message.author || "")
+    meta.textContent = `${author} · ${time}`
     bubble.appendChild(meta)
     if (message.body) {
       const body = document.createElement("div")
@@ -288,6 +334,7 @@
       .then((data) => {
         if (!data) return
         setVisitorToken(data.token)
+        if (data.name) setVisitorName(data.name)
         for (const message of data.messages || []) append(message)
         if (!log.children.length) emptyState()
         connectEvents()
@@ -340,10 +387,11 @@
     if (!text) return
     send.disabled = true
     setStatus("Sending…")
+    setVisitorName(nameInput.value)
     fetch(`${base}/api/messages`, {
       method: "POST",
       headers: apiHeaders({ "content-type": "application/json" }),
-      body: JSON.stringify({ body: text })
+      body: JSON.stringify({ body: text, name: visitorName })
     })
       .then((res) => {
         if (res.status === 403) {

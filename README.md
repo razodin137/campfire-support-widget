@@ -24,15 +24,18 @@ flowchart LR
 
 - **One conversation per visitor.** On a visitor's first message the bridge
   signs in to Campfire as your administrator account, creates a bot named
-  `Visitor <ip> (<token4>)`, and opens a direct room between that bot and the
-  agent. The message is posted through the bot API, so it appears as that
-  visitor's own DM. Twenty visitors means twenty distinct DMs, each labelled
-  with its IP.
+  `<name or Visitor> · <ip> · <token4>`, and opens a direct room between that
+  bot and the agent. The message is posted through the bot API, so it appears
+  as that visitor's own DM. Twenty visitors means twenty distinct DMs, each
+  labelled with a name (if they typed one) and their IP.
 - **Visitor identity.** The browser keeps a random visitor token in
   `localStorage` (`campfire-visitor-token`) and sends it as `X-Visitor-Token`.
-  The bridge records the IP the request came from (and keeps a list of IPs the
-  visitor has used), so a returning visitor keeps the same conversation and a
-  banned IP is still refused even if the visitor clears storage.
+  The widget also has an optional "Your name" field (`campfire-visitor-name`);
+  the name is self-reported, stored on the visitor, and included in the
+  Campfire bot name. Changing it renames the bot in Campfire. The bridge
+  records the IP the request came from (and keeps a list of IPs the visitor has
+  used), so a returning visitor keeps the same conversation and a banned IP is
+  still refused even if the visitor clears storage.
 - **Agent replies.** When the agent replies in the visitor's direct room,
   Campfire POSTs the message to that bot's webhook (the bridge). The bridge
   routes it to that visitor's open widgets over SSE. In direct rooms every
@@ -131,8 +134,9 @@ npm start
 The bridge listens on `127.0.0.1:4321` (widget, API, SSE, webhook, admin) and
 `127.0.0.1:4322` (demo storefront). Open the demo at `http://localhost:4322/`,
 send a message, and check Campfire: a direct message from
-`Visitor <your-ip> (<id>)` appears with your message. Reply in that room and
-the answer shows up in the widget live. Health check: `GET http://localhost:4321/up`.
+`<name or Visitor> · <your-ip> · <id>` appears with your message. Reply in that
+room and the answer shows up in the widget live. Health check:
+`GET http://localhost:4321/up`.
 
 ## 3. Embed the widget on your site
 
@@ -198,8 +202,11 @@ Add the WordPress site's origin (for example `https://www.example.com`) to
 
 ## Distinguishing visitors and banning IPs
 
-Each visitor's bot is named `Visitor <ip> (<first 4 token chars>)`, and its
-direct room is labelled with that name in the agent's sidebar. The IP comes
+Each visitor's bot is named `<name or Visitor> · <ip> · <first 4 token chars>`,
+and its direct room is labelled with that name in the agent's sidebar. The name
+comes from the optional "Your name" field in the widget (trimmed, control
+characters stripped, capped at 40 characters); it is self-reported, not
+verified. Without a name the label is `Visitor · <ip> · <token4>`. The IP comes
 from the socket address by default. Behind a reverse proxy (Once's proxy,
 nginx, Caddy, a load balancer), set `TRUST_PROXY` to the number of proxies in
 front of the bridge — typically `1` — so the client IP is read from the
@@ -286,10 +293,11 @@ spam, not as the only defense; rate-limit at your reverse proxy too.
   room. Deactivate old bots in Campfire's **Account → Bots** (their direct
   rooms stay in the sidebar) or clean up periodically; there is no automatic
   retention policy yet.
-- **Visitor identity is a browser token + IP.** Clearing `localStorage` starts
-  a new conversation (same IP, new bot/room) unless the IP is banned. Verified
-  identities (Ghost members, WordPress users) would need a signed token checked
-  by the bridge.
+- **Visitor identity is a browser token + IP + self-reported name.** The name is
+  whatever the visitor typed, so treat it as a label, not proof; clearing
+  `localStorage` starts a new conversation (same IP, new bot/room) unless the IP
+  is banned. Verified identities (Ghost members, WordPress users) would need a
+  signed token checked by the bridge.
 - **Persistence is one JSON file**, capped at the last 200 messages per
   visitor. Use SQLite/Postgres for serious volume.
 - **Visitor uploads, typing indicators, and presence** are not implemented;

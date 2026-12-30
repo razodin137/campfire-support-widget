@@ -72,6 +72,8 @@ const LT_ENTITY_RE = /&lt;/g
 const GT_ENTITY_RE = /&gt;/g
 const AMP_ENTITY_RE = /&amp;/g
 const AGENT_MESSAGE_ID_RE = /^c-\d+$/
+const MAX_NAME_LENGTH = 40
+const BOT_EDIT_PAGE_RE = /\/account\/bots\/\d+\/edit/
 
 const hasAdminLogin = Boolean(CAMPFIRE_ADMIN_EMAIL && CAMPFIRE_ADMIN_PASSWORD)
 if (!CAMPFIRE_ADMIN_COOKIE && !hasAdminLogin) {
@@ -253,10 +255,10 @@ async function adminGet(pathname) {
   return campfireRequest(`${CAMPFIRE_URL}${pathname}`, { headers: { cookie } })
 }
 
-async function adminPost(pathname, form, retry = true) {
+async function adminForm(pathname, form, method, retry = true) {
   const cookie = await adminCookie()
   const res = await campfireRequest(`${CAMPFIRE_URL}${pathname}`, {
-    method: "POST",
+    method,
     headers: {
       cookie,
       origin: campfireOrigin(),
@@ -268,9 +270,13 @@ async function adminPost(pathname, form, retry = true) {
   const sentBackToLogin = res.status === 302 && SESSION_PATH_RE.test(res.location)
   if (retry && (res.status === 401 || res.status === 403 || sentBackToLogin)) {
     resetAdminSession()
-    return adminPost(pathname, form, false)
+    return adminForm(pathname, form, method, false)
   }
   return res
+}
+
+function adminPost(pathname, form) {
+  return adminForm(pathname, form, "POST")
 }
 
 function escapeHtml(value) {
@@ -298,16 +304,59 @@ async function findBot(name) {
   return { id: Number(idMatch[1]), key: keyMatch[1] }
 }
 
+function cleanName(value) {
+  const printable = [ ...String(value || "") ]
+    .filter((char) => {
+      const code = char.charCodeAt(0)
+      return code >= 32 && code !== 127
+    })
+    .join("")
+  return printable.replace(SPACE_RUN_RE, " ").trim().slice(0, MAX_NAME_LENGTH)
+}
+
 function botNameFor(visitor) {
-  return `Visitor ${visitor.ip} (${visitor.token.slice(0, 4)})`
+  const label = visitor.name || "Visitor"
+  return `${label} · ${visitor.ip} · ${visitor.token.slice(0, 4)}`
+}
+
+function campfireWebhookUrl() {
+  return `${PUBLIC_URL}/webhook${WEBHOOK_TOKEN ? `?token=${encodeURIComponent(WEBHOOK_TOKEN)}` : ""}`
+}
+
+/** Rename the visitor's Campfire bot so agent-facing labels follow their name.
+ *  Campfire's bot update removes the webhook when webhook_url is omitted, so
+ *  always send it back along with the new name. */
+async function renameBot(visitor) {
+  const botName = botNameFor(visitor)
+  if (visitor.botName === botName) return
+  const form = { "user[name]": botName, "user[webhook_url]": campfireWebhookUrl() }
+  const res = await adminForm(`/account/bots/${visitor.botId}`, form, "PATCH")
+  if ((res.status !== 302 && res.status !== 303) || BOT_EDIT_PAGE_RE.test(res.location)) {
+    throw new Error(`campfire bot rename failed (${res.status})`)
+  }
+  visitor.botName = botName
+  saveState()
+}
+
+async function applyVisitorName(visitor, rawName) {
+  const name = cleanName(rawName)
+  if (name === (visitor.name || "")) return
+  visitor.name = name
+  saveState()
+  if (visitor.botId && visitor.botKey) {
+    try {
+      await renameBot(visitor)
+    } catch (err) {
+      console.warn(`bot rename failed for visitor ${visitor.token.slice(0, 8)}:`, err.message)
+    }
+  }
 }
 
 async function provisionConversation(visitor) {
   const botName = botNameFor(visitor)
   let bot = await findBot(botName)
   if (!bot) {
-    const webhookUrl = `${PUBLIC_URL}/webhook${WEBHOOK_TOKEN ? `?token=${encodeURIComponent(WEBHOOK_TOKEN)}` : ""}`
-    const res = await adminPost("/account/bots", { "user[name]": botName, "user[webhook_url]": webhookUrl })
+    const res = await adminPost("/account/bots", { "user[name]": botName, "user[webhook_url]": campfireWebhookUrl() })
     if (res.status !== 302) throw new Error(`campfire bot create failed (${res.status})`)
     bot = await findBot(botName)
     if (!bot) throw new Error("campfire created the bot but it is not listed on the Bots page")
@@ -590,6 +639,7 @@ async function handleAdmin(req, res, url) {
   if (pathname === "/admin/visitors" && req.method === "GET") {
     const visitors = Object.values(state.visitors).map((visitor) => ({
       token: visitor.token,
+      name: visitor.name || "",
       ip: visitor.ip,
       ips: Array.isArray(visitor.ips) ? visitor.ips : [ visitor.ip ],
       botId: visitor.botId || null,
@@ -693,7 +743,7 @@ const apiServer = http.createServer(async (req, res) => {
         sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
         return
       }
-      sendJson(res, 200, { token: visitor.token, messages: visitor.messages }, corsHeaders(req))
+      sendJson(res, 200, { token: visitor.token, name: visitor.name || "", messages: visitor.messages }, corsHeaders(req))
       return
     }
 
@@ -755,6 +805,7 @@ const apiServer = http.createServer(async (req, res) => {
         sendJson(res, 403, { error: "Chat is unavailable from this network." }, corsHeaders(req))
         return
       }
+      if (typeof payload.name === "string") await applyVisitorName(visitor, payload.name)
       await ensureConversation(visitor)
       await postToCampfire(visitor, text)
       const message = {
