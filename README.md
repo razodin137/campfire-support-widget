@@ -73,6 +73,8 @@ flowchart LR
 server.js                     bridge: widget API, SSE, Campfire provisioning, webhook, bans
 public/widget.js              embeddable widget (shadow DOM, styles isolated)
 public/index.html, index.css  demo storefront that loads the widget
+campfire/refresh_direct_rooms_on_user_rename.rb
+                              optional Campfire initializer for live Ping list renames
 Dockerfile, docker-compose.yml
 .env.example
 ```
@@ -212,6 +214,24 @@ nginx, Caddy, a load balancer), set `TRUST_PROXY` to the number of proxies in
 front of the bridge — typically `1` — so the client IP is read from the
 rightmost entry of `X-Forwarded-For`. Never trust `X-Forwarded-For` when
 clients can reach the bridge directly; leave `TRUST_PROXY=0` in that case.
+
+Campfire abbreviates each Ping row in the sidebar to the first word of the bot
+name, so `Ada Lovelace · 203.0.113.7 · 9b67` shows as `Ada`. Campfire also
+caches each Ping row by membership and only broadcasts a replacement when a
+direct room is created or involvement changes, so a rename leaves open
+sidebars showing the old name until they reload. The included Campfire
+initializer fixes that: when a user's name changes it touches the direct-room
+memberships and broadcasts a replacement row to each member's sidebar. Install
+it in Campfire and restart:
+
+```sh
+docker cp campfire/refresh_direct_rooms_on_user_rename.rb <campfire-container>:/rails/config/initializers/
+docker restart <campfire-container>
+```
+
+The open room header still refreshes on the next page load. Re-apply the
+initializer after upgrading or recreating the Campfire container (it lives
+outside the widget repo's own deployment).
 
 The admin API is available when `ADMIN_TOKEN` is set and uses
 `Authorization: Bearer <ADMIN_TOKEN>`:
