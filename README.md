@@ -50,7 +50,7 @@ flowchart LR
   visitor has used), so a returning visitor keeps the same conversation and a
   banned IP is still refused even if the visitor clears storage.
 - **Visitor identity.** The browser keeps a random visitor token in
-  `localStorage` (`campfire-visitor-token`) and sends it as `X-Visitor-Token`.
+  `localStorage` (`support-chat-token`) and sends it as `X-Visitor-Token`.
   Before a new chat starts, the widget fades in a one-time prompt: "Just one
   quick question first, could I get your name please so I know who I'm
   addressing?". The name is required for a new conversation, self-reported,
@@ -72,9 +72,12 @@ flowchart LR
   its attachment. For each agent message the bridge reads the room's latest
   message HTML from the bot API (`GET .../messages.html`) and extracts the
   attachment URL, filename, and type: images render inline, audio and video get
-  players, and other files show as links. The URLs are Campfire's signed Active
-  Storage URLs. Agent messages already stored before this support existed are
-  enriched on bridge startup.
+  players, and other files show as links. Attachment bytes are proxied through
+  the bridge at `GET /api/attachment?path=...` (restricted to Campfire's
+  `/rails/active_storage/` paths, redirects followed with the admin session,
+  cached for 30 minutes), so the visitor's browser never loads a Campfire URL.
+  Agent messages already stored before this support existed are enriched on
+  bridge startup.
 - **Agent avatars.** The same message HTML carries the agent's Campfire avatar
   URL. Campfire avatar URLs require a signed-in session, so the bridge proxies
   them at `GET /api/avatar?path=...` (restricted to Campfire's
@@ -374,11 +377,18 @@ identifier:
   arrive immediately.
 - **Keep secrets on the bridge.** Bot keys, the admin session, and visitor
   state live in `DATA_DIR/state.json`; the widget never sees them.
-- **Attachments load from Campfire.** Image, audio, and video URLs point at
-  `CAMPFIRE_URL`'s `/rails/active_storage/...`; visitors' browsers must be able
-  to reach that origin (true for any public Campfire deployment). The bridge
-  does not proxy attachment bytes; agent avatars are proxied through
-  `/api/avatar` because Campfire's avatar endpoint requires a session.
+- **Visitors only talk to the bridge.** Attachments and avatars are proxied
+  through `GET /api/attachment` and `GET /api/avatar` (cached for 30 minutes),
+  so image/audio/video URLs in the widget point at the bridge's own origin and
+  Campfire can stay internal. The proxy buffers attachment responses and does
+  not forward `Range` requests, which is fine for typical images/voice notes.
+- **Customer-facing errors are generic.** Internal failures (Campfire errors,
+  deleted bots, HTTP statuses) are logged on the server with the chat ID
+  (`campfire-support-widget: send failed for chat-xxxxxxxx: ...`); the visitor
+  sees only a plain retry message mentioning their Chat ID. No Campfire or bot
+  wording, and no technical identifiers, are sent to the browser. The widget's
+  DOM id and storage keys are neutral (`support-chat-widget`,
+  `support-chat-token`).
 - **Protect the webhook and admin API.** Set `WEBHOOK_TOKEN` and register the
   bot webhook URLs with the matching `?token=` (the bridge does this itself),
   and set `ADMIN_TOKEN` before exposing `/admin/*`.
@@ -402,6 +412,13 @@ identifier:
   stop random `chat-…` bots showing up in All Talk.
 - **Older bots keep old names.** Visitor bots created before the chat-ID scheme
   still have name/IP labels until renamed or removed.
+- **Deleting a bot breaks its conversation.** Deactivating or deleting a
+  visitor's Campfire bot makes new messages fail; the widget shows the generic
+  retry message with the Chat ID and the server log records `send failed for
+  chat-…`. There is no automatic reprovision or cleanup yet; delete only
+  finished conversations. A browser that still had the old
+  `campfire-visitor-token` storage key starts a fresh conversation under the
+  renamed `support-chat-token` key.
 - **Visitor identity is a browser token + IP + self-reported name.** The name is
   whatever the visitor typed once at the start of the chat, so treat it as a
   label, not proof; the chat ID in the widget header is the stable reference

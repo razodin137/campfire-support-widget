@@ -109,6 +109,7 @@ function saveState() {
 const clientsByVisitor = new Map()
 const provisioning = new Map()
 const avatarCache = new Map()
+const attachmentCache = new Map()
 
 function sendToVisitor(token, event, data) {
   const clients = clientsByVisitor.get(token)
@@ -636,10 +637,87 @@ function campfireAssetUrl(value) {
   try {
     const url = new URL(raw, `${CAMPFIRE_URL}/`)
     if (!url.pathname.startsWith("/rails/active_storage/")) return ""
-    return `${CAMPFIRE_URL}${url.pathname}${url.search}`
+    return `/api/attachment?path=${encodeURIComponent(`${url.pathname}${url.search}`)}`
   } catch {
     return ""
   }
+}
+
+function normalizeAssetPath(value) {
+  const raw = String(value || "").trim()
+  if (!raw) return ""
+  try {
+    const url = new URL(raw, `${CAMPFIRE_URL}/`)
+    const base = new URL(CAMPFIRE_URL)
+    if (url.origin !== base.origin || !url.pathname.startsWith("/rails/active_storage/")) return ""
+    return `${url.pathname}${url.search}`
+  } catch {
+    return ""
+  }
+}
+
+async function requestCampfireAsset(assetPath, cookie, hops) {
+  const res = await campfireRequest(`${CAMPFIRE_URL}${assetPath}`, { headers: { cookie }, timeout: 15000 })
+  if (res.status >= 300 && res.status < 400 && res.headers.location) {
+    if (hops >= 4) throw new Error("too many attachment redirects")
+    const base = new URL(CAMPFIRE_URL)
+    const next = new URL(res.headers.location, `${CAMPFIRE_URL}${assetPath}`)
+    if (next.origin !== base.origin) throw new Error("unexpected attachment redirect")
+    let nextCookie = cookie
+    if (SESSION_PATH_RE.test(next.pathname)) {
+      resetAdminSession()
+      nextCookie = await adminCookie()
+    }
+    return requestCampfireAsset(`${next.pathname}${next.search}`, nextCookie, hops + 1)
+  }
+  if (res.status !== 200) throw new Error(`campfire asset fetch failed (${res.status})`)
+  return {
+    contentType: res.headers["content-type"] || "application/octet-stream",
+    body: res.body
+  }
+}
+
+async function fetchCampfireAsset(assetPath) {
+  const cached = attachmentCache.get(assetPath)
+  if (cached && cached.expiresAt > Date.now()) return cached
+  const asset = await requestCampfireAsset(assetPath, await adminCookie(), 0)
+  const entry = { ...asset, expiresAt: Date.now() + 30 * 60 * 1000 }
+  if (asset.body.length <= 10 * 1024 * 1024) {
+    attachmentCache.set(assetPath, entry)
+    if (attachmentCache.size > 20) attachmentCache.delete(attachmentCache.keys().next().value)
+  }
+  return entry
+}
+
+function proxyAssetUrl(value) {
+  const raw = String(value || "")
+  if (!raw || raw.startsWith("/api/attachment?")) return raw
+  let assetPath = raw
+  if (assetPath.startsWith(`${CAMPFIRE_URL}/rails/active_storage/`)) assetPath = assetPath.slice(CAMPFIRE_URL.length)
+  if (assetPath.startsWith("/rails/active_storage/")) return `/api/attachment?path=${encodeURIComponent(assetPath)}`
+  return raw
+}
+
+function migrateAttachmentUrls() {
+  let changed = false
+  for (const visitor of Object.values(state.visitors)) {
+    for (const message of visitor.messages) {
+      const { attachment } = message
+      if (attachment) {
+        for (const key of [ "url", "fullUrl", "poster" ]) {
+          const current = attachment[key]
+          if (typeof current === "string" && current) {
+            const next = proxyAssetUrl(current)
+            if (next !== current) {
+              attachment[key] = next
+              changed = true
+            }
+          }
+        }
+      }
+    }
+  }
+  if (changed) saveState()
 }
 
 function normalizeAvatarPath(value) {
@@ -971,6 +1049,28 @@ const apiServer = http.createServer(async (req, res) => {
       return
     }
 
+    if (pathname === "/api/attachment" && req.method === "GET") {
+      const assetPath = normalizeAssetPath(url.searchParams.get("path"))
+      if (!assetPath) {
+        sendEmpty(res, 404)
+        return
+      }
+      try {
+        const asset = await fetchCampfireAsset(assetPath)
+        res.writeHead(200, {
+          "content-type": asset.contentType,
+          "content-length": asset.body.length,
+          "cache-control": "private, max-age=1800",
+          ...corsHeaders(req)
+        })
+        res.end(asset.body)
+      } catch (err) {
+        console.warn("attachment fetch failed:", err.message)
+        sendEmpty(res, 404)
+      }
+      return
+    }
+
     if (pathname === "/api/avatar" && req.method === "GET") {
       const avatarPath = normalizeAvatarPath(url.searchParams.get("path"))
       if (!avatarPath) {
@@ -1004,12 +1104,12 @@ const apiServer = http.createServer(async (req, res) => {
       try {
         payload = JSON.parse(raw)
       } catch {
-        sendJson(res, 400, { error: "invalid json" }, corsHeaders(req))
+        sendJson(res, 400, { error: "Something went wrong. Please try again." }, corsHeaders(req))
         return
       }
       const visitor = getVisitor(visitorToken(req, url))
       if (!visitor) {
-        sendJson(res, 404, { error: "visitor not found" }, corsHeaders(req))
+        sendJson(res, 404, { error: "Chat session expired. Please reload the page." }, corsHeaders(req))
         return
       }
       touchVisitor(visitor, ip)
@@ -1080,16 +1180,16 @@ const apiServer = http.createServer(async (req, res) => {
       try {
         payload = JSON.parse(raw)
       } catch {
-        sendJson(res, 400, { error: "invalid json" }, corsHeaders(req))
+        sendJson(res, 400, { error: "Something went wrong. Please try again." }, corsHeaders(req))
         return
       }
       const text = typeof payload.body === "string" ? payload.body.trim() : ""
       if (!text) {
-        sendJson(res, 422, { error: "message body required" }, corsHeaders(req))
+        sendJson(res, 422, { error: "Message text is required." }, corsHeaders(req))
         return
       }
       if (text.length > MAX_BODY) {
-        sendJson(res, 422, { error: `message too long (max ${MAX_BODY})` }, corsHeaders(req))
+        sendJson(res, 422, { error: "Your message is too long." }, corsHeaders(req))
         return
       }
 
@@ -1106,8 +1206,16 @@ const apiServer = http.createServer(async (req, res) => {
           saveState()
         }
       }
-      await ensureConversation(visitor)
-      await postToCampfire(visitor, text)
+      try {
+        await ensureConversation(visitor)
+        await postToCampfire(visitor, text)
+      } catch (err) {
+        console.error(`campfire-support-widget: send failed for ${chatIdFor(visitor)}:`, err.message)
+        sendJson(res, 502, {
+          error: `We couldn't send your message just now. Please try again — if it keeps happening, mention Chat ID ${chatIdFor(visitor)} so we can look into it.`
+        }, corsHeaders(req))
+        return
+      }
       const message = {
         id: `v-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
         role: "visitor",
@@ -1194,7 +1302,11 @@ const apiServer = http.createServer(async (req, res) => {
   } catch (err) {
     console.error(`${req.method} ${pathname} failed:`, err.message)
     if (!res.headersSent) {
-      sendJson(res, err.status || 502, { error: err.message }, corsHeaders(req))
+      if (err.status === 413) {
+        sendJson(res, 413, { error: "Your message is too long." }, corsHeaders(req))
+      } else {
+        sendJson(res, 502, { error: "Something went wrong. Please try again in a moment." }, corsHeaders(req))
+      }
     } else {
       res.end()
     }
@@ -1225,6 +1337,7 @@ siteServer.listen(SITE_PORT, () => {
   console.log(`campfire-support-widget: demo site on :${SITE_PORT}`)
 })
 
+migrateAttachmentUrls()
 backfillAttachments().catch((err) => console.warn("attachment backfill failed:", err.message))
 
 process.on("uncaughtException", (err) => {

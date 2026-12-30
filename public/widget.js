@@ -5,7 +5,7 @@
   const base = script && script.src ? new URL(script.src).origin : location.origin
 
   const host = document.createElement("div")
-  host.id = "campfire-support-widget"
+  host.id = "support-chat-widget"
   document.body.appendChild(host)
   const shadow = host.attachShadow({ mode: "open" })
 
@@ -261,7 +261,7 @@
   let chatReady = false
   let nameSubmitting = false
   try {
-    visitorToken = localStorage.getItem("campfire-visitor-token") || ""
+    visitorToken = localStorage.getItem("support-chat-token") || ""
   } catch {
     visitorToken = ""
   }
@@ -323,7 +323,7 @@
     if (!token || token === visitorToken) return
     visitorToken = token
     try {
-      localStorage.setItem("campfire-visitor-token", token)
+      localStorage.setItem("support-chat-token", token)
     } catch {
       /* storage unavailable — keep the in-memory token */
     }
@@ -415,16 +415,26 @@
     return container
   }
 
+  function resolveAssetUrl(value) {
+    if (!value) return ""
+    return value.startsWith("http") ? value : `${base}${value}`
+  }
+
+  function errorMessage(err, fallback) {
+    if (err && err.name !== "TypeError" && err.name !== "SyntaxError" && err.message) return err.message
+    return fallback
+  }
+
   function renderAttachment(attachment) {
     if (!attachment || !attachment.url) return null
     if (attachment.kind === "image") {
       const link = document.createElement("a")
-      link.href = attachment.fullUrl || attachment.url
+      link.href = resolveAssetUrl(attachment.fullUrl || attachment.url)
       link.target = "_blank"
       link.rel = "noopener noreferrer"
       const img = document.createElement("img")
       img.className = "attachment-image"
-      img.src = attachment.url
+      img.src = resolveAssetUrl(attachment.url)
       img.alt = attachment.filename || "Image"
       img.loading = "lazy"
       link.appendChild(img)
@@ -433,7 +443,7 @@
     if (attachment.kind === "audio") {
       const audio = document.createElement("audio")
       audio.className = "attachment-audio"
-      audio.src = attachment.url
+      audio.src = resolveAssetUrl(attachment.url)
       audio.controls = true
       audio.preload = "none"
       return audio
@@ -441,15 +451,15 @@
     if (attachment.kind === "video") {
       const video = document.createElement("video")
       video.className = "attachment-video"
-      video.src = attachment.url
-      if (attachment.poster) video.poster = attachment.poster
+      video.src = resolveAssetUrl(attachment.url)
+      if (attachment.poster) video.poster = resolveAssetUrl(attachment.poster)
       video.controls = true
       video.preload = "none"
       return video
     }
     const link = document.createElement("a")
     link.className = "attachment-file"
-    link.href = attachment.url
+    link.href = resolveAssetUrl(attachment.url)
     link.target = "_blank"
     link.rel = "noopener noreferrer"
     link.textContent = attachment.filename || "Attachment"
@@ -618,7 +628,7 @@
         scrollToBottom()
       })
       .catch((err) => {
-        introStatus.textContent = err.message || "Could not save your name — try again."
+        introStatus.textContent = errorMessage(err, "Could not save your name — please try again.")
         introStatus.className = "intro-status error"
       })
       .finally(() => {
@@ -651,7 +661,7 @@
         append(message)
         setStatus("")
       })
-      .catch((err) => setStatus(err.message || "Message failed — try again.", true))
+      .catch((err) => setStatus(errorMessage(err, "Message could not be sent. Please try again."), true))
       .finally(() => {
         if (!banned) send.disabled = false
         input.focus()
